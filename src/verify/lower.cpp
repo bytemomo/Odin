@@ -689,6 +689,7 @@ struct FuncCtx {
 	std::unordered_map<std::string, ExprPtr>      local_refinements;
 	std::unordered_map<std::string, ExprPtr>      local_const_bindings;
 	std::unordered_map<std::string, PtrArgTarget> ptr_aliases;
+	std::unordered_map<std::string, std::string>  raw_slice_views;
 	std::unordered_set<std::string>               pointer_vars;
 	std::vector<ControlTarget>                    control_stack;
 	std::vector<std::vector<::Ast *>>             defer_scopes;
@@ -725,6 +726,7 @@ struct Lowerer {
 
 	std::unordered_map<::Type *, std::string>   named_type_names;
 	std::unordered_map<::Entity *, std::string> proc_names;
+	std::unordered_map<::Entity *, uint64_t>    proc_value_ids;
 	std::unordered_map<::Type *, Type>          type_cache;
 	std::unordered_set<std::string>             used_struct_names;
 	std::unordered_set<std::string>             used_enum_names;
@@ -1494,6 +1496,163 @@ struct Lowerer {
 		return nullptr;
 	}
 
+	ExprPtr lower_proc_value(::Entity *e, const SourcePos &pos) {
+		std::unordered_map<::Entity *, uint64_t>::const_iterator it = proc_value_ids.find(e);
+		uint64_t tag = 0;
+		if (it != proc_value_ids.end()) {
+			tag = it->second;
+		} else {
+			tag = (uint64_t)proc_value_ids.size() + 1;
+			proc_value_ids[e] = tag;
+		}
+		return make_bv(0, tag, target_ptr_bits(), false, pos);
+	}
+
+	std::string extract_raw_view_backing(FuncCtx *ctx, ::Ast *ast) {
+		::Ast *u = ::unparen_expr(ast);
+		if (u == nullptr) return "";
+		if (u->kind == ::Ast_CallExpr && u->CallExpr.args.count >= 1) {
+			::Ast *proc_u = ::unparen_expr(u->CallExpr.proc);
+			if (proc_u != nullptr && proc_u->tav.mode == ::Addressing_Builtin) {
+				::Entity *be = ::entity_of_node(proc_u);
+				if (be != nullptr && be->kind == ::Entity_Builtin && be->Builtin.id == ::BuiltinProc_raw_data) {
+					u = ::unparen_expr(u->CallExpr.args[0]);
+				}
+			}
+		}
+		while (u != nullptr) {
+			u = ::unparen_expr(u);
+			if (u == nullptr) break;
+			if (u->kind == ::Ast_Ident) {
+				std::string name = odin_str(u->Ident.token.string);
+				if (ctx->local_vars.count(name) > 0) return name;
+				return "";
+			}
+			if (u->kind == ::Ast_SliceExpr) {
+				u = u->SliceExpr.expr;
+			} else if (u->kind == ::Ast_DerefExpr) {
+				u = u->DerefExpr.expr;
+			} else if (u->kind == ::Ast_SelectorExpr) {
+				u = u->SelectorExpr.expr;
+			} else if (u->kind == ::Ast_IndexExpr) {
+				u = u->IndexExpr.expr;
+			} else if (u->kind == ::Ast_UnaryExpr && u->UnaryExpr.op.kind == ::Token_And) {
+				u = u->UnaryExpr.expr;
+			} else {
+				break;
+			}
+		}
+		return "";
+	}
+
+	ExprPtr try_lower_ptr_reinterpret_cast(
+		FuncCtx *ctx,
+		::Ast *src_ast,
+		const ExprPtr &src_expr,
+		::Type *dst_ot,
+		const Type &dst,
+		std::vector<StmtPtr> *stmts,
+		const SourcePos &pos
+	) {
+		if (!src_expr || dst.kind != TY_REF) return nullptr;
+		const Type &src_u = unwrap_ref(src_expr->type);
+		const Type &dst_u = unwrap_ref(dst);
+		if (src_u.equals(dst_u)) return nullptr;
+
+		::Type *dst_bt = dst_ot != nullptr ? ::base_type(dst_ot) : nullptr;
+		::Type *dst_elem_ot = (dst_bt != nullptr && dst_bt->kind == ::Type_Pointer) ? dst_bt->Pointer.elem : nullptr;
+
+		if (src_u.kind == TY_SLICE || src_u.kind == TY_DYN_ARRAY || src_u.kind == TY_FIXED_ARRAY) {
+			::Type *src_ot = src_ast != nullptr ? ::type_of_expr(src_ast) : nullptr;
+			::Type *src_bt = src_ot != nullptr ? ::base_type(src_ot) : nullptr;
+			::Type *src_elem_ot = nullptr;
+			if (src_bt != nullptr) {
+				if (src_bt->kind == ::Type_MultiPointer) src_elem_ot = src_bt->MultiPointer.elem;
+				else if (src_bt->kind == ::Type_Slice) src_elem_ot = src_bt->Slice.elem;
+				else if (src_bt->kind == ::Type_DynamicArray) src_elem_ot = src_bt->DynamicArray.elem;
+				else if (src_bt->kind == ::Type_Array) src_elem_ot = src_bt->Array.elem;
+			}
+			i64 dst_size = dst_elem_ot != nullptr ? ::type_size_of(dst_elem_ot) : 0;
+			i64 elem_size = src_elem_ot != nullptr ? ::type_size_of(src_elem_ot) : 1;
+			ExprPtr slen = (src_u.kind == TY_FIXED_ARRAY)
+				? make_bv(0, src_u.array_len, target_int_bits(), true, pos)
+				: make_slice_len(src_expr, pos);
+			if (dst_size > 0 && elem_size > 0 && !ctx->in_contract && stmts != nullptr) {
+				i64 req_elems = (dst_size + elem_size - 1) / elem_size;
+				ExprPtr need = make_bv(0, (uint64_t)req_elems, target_int_bits(), true, pos);
+				ExprPtr cond = make_binary(BOP_SGE, slen, need, Type::make_bool(), false, pos);
+				stmts->push_back(make_assert_stmt(
+					OB_SLICE_BOUNDS,
+					ctx->fn ? ctx->fn->name : "",
+					"pointer cast from slice/raw_data requires buffer of at least " + std::to_string(dst_size) + " bytes",
+					cond,
+					pos
+				));
+			}
+			if (stmts == nullptr || ctx->in_contract) {
+				ExprPtr a = std::make_shared<Expr>();
+				a->kind = EX_ANY;
+				a->type = dst;
+				a->pos = pos;
+				return a;
+			}
+			std::string rv = fresh_tmp("ptr_cast");
+			ctx->local_vars[rv] = dst;
+			ctx->local_vars[rv + "$is_nil"] = Type::make_bool();
+			stmts->push_back(make_havoc_stmt(rv, dst, pos));
+			ExprPtr is_nil_e = (dst_size > 0 && elem_size > 0)
+				? make_bool(false, pos)
+				: make_binary(BOP_EQ, slen, make_bv(0, 0, target_int_bits(), true, pos), Type::make_bool(), false, pos);
+			stmts->push_back(make_assign_stmt(rv + "$is_nil", Type::make_bool(), is_nil_e, pos));
+			std::string backing = extract_raw_view_backing(ctx, src_ast);
+			if (!backing.empty()) {
+				ctx->raw_slice_views[rv] = backing;
+			}
+			return make_var(rv, dst, pos);
+		}
+
+		if (src_u.kind == TY_BV || src_expr->type.kind == TY_REF) {
+			if (stmts == nullptr || ctx->in_contract) {
+				ExprPtr a = std::make_shared<Expr>();
+				a->kind = EX_ANY;
+				a->type = dst;
+				a->pos = pos;
+				return a;
+			}
+			std::string rv = fresh_tmp("ptr_cast");
+			ctx->local_vars[rv] = dst;
+			ctx->local_vars[rv + "$is_nil"] = Type::make_bool();
+			stmts->push_back(make_havoc_stmt(rv, dst, pos));
+			ExprPtr is_nil_e;
+			if (src_expr->type.kind == TY_REF) {
+				if (src_expr->kind == EX_VAR && !src_expr->name.empty()) {
+					std::string snil = src_expr->name + "$is_nil";
+					if (ctx->local_vars.count(snil) == 0) {
+						ctx->local_vars[snil] = Type::make_bool();
+					}
+					is_nil_e = make_var(snil, Type::make_bool(), pos);
+				} else {
+					is_nil_e = make_bool(false, pos);
+				}
+				if (src_expr->kind == EX_VAR && !src_expr->name.empty()) {
+					std::unordered_map<std::string, std::string>::const_iterator vit = ctx->raw_slice_views.find(src_expr->name);
+					if (vit != ctx->raw_slice_views.end()) {
+						ctx->raw_slice_views[rv] = vit->second;
+					} else if (ctx->local_vars.count(src_expr->name) > 0) {
+						ctx->raw_slice_views[rv] = src_expr->name;
+					}
+				}
+			} else {
+				uint32_t sw = bv_width_of(src_u);
+				is_nil_e = make_binary(BOP_EQ, src_expr, make_bv(0, 0, sw, src_u.is_signed, pos), Type::make_bool(), false, pos);
+			}
+			stmts->push_back(make_assign_stmt(rv + "$is_nil", Type::make_bool(), is_nil_e, pos));
+			return make_var(rv, dst, pos);
+		}
+
+		return nullptr;
+	}
+
 	ExprPtr coerce_to_type(const ExprPtr &e, const Type &dst_in, const SourcePos &pos) {
 		if (!e) return nullptr;
 		const Type &src = unwrap_ref(e->type);
@@ -2010,7 +2169,8 @@ struct Lowerer {
 		case ::Ast_TernaryIfExpr:
 			return lower_ternary_if(ctx, node, expected_t, stmts);
 		case ::Ast_TypeCast: {
-			Type dst = lower_type(::type_of_expr(node), pos);
+			::Type *dst_ot = ::type_of_expr(node);
+			Type dst = lower_type(dst_ot, pos);
 			ExprPtr inner = lower_expr(ctx, node->TypeCast.expr, &dst, stmts);
 			Type src_t = inner ? inner->type : Type::make_unit();
 			bool is_transmute = (node->TypeCast.token.kind == ::Token_transmute);
@@ -2030,14 +2190,19 @@ struct Lowerer {
 				a->pos = pos;
 				return a;
 			}
+			ExprPtr ptr_res = try_lower_ptr_reinterpret_cast(ctx, node->TypeCast.expr, inner, dst_ot, dst, stmts, pos);
+			if (ptr_res) return ptr_res;
 			ExprPtr res = coerce_to_type(inner, dst, pos);
 			emit_enum_valid_check(ctx, res, src_t, dst, stmts, pos);
 			return res;
 		}
 		case ::Ast_AutoCast: {
-			Type dst = lower_type(::type_of_expr(node), pos);
+			::Type *dst_ot = ::type_of_expr(node);
+			Type dst = lower_type(dst_ot, pos);
 			ExprPtr inner = lower_expr(ctx, node->AutoCast.expr, &dst, stmts);
 			Type src_t = inner ? inner->type : Type::make_unit();
+			ExprPtr ptr_res = try_lower_ptr_reinterpret_cast(ctx, node->AutoCast.expr, inner, dst_ot, dst, stmts, pos);
+			if (ptr_res) return ptr_res;
 			ExprPtr res = coerce_to_type(inner, dst, pos);
 			emit_enum_valid_check(ctx, res, src_t, dst, stmts, pos);
 			return res;
@@ -2166,9 +2331,7 @@ struct Lowerer {
 		}
 
 		if (e->kind == ::Entity_Procedure || e->kind == ::Entity_ProcGroup) {
-			uint64_t tag = (uint64_t)(uintptr_t)e;
-			if (tag == 0) tag = 1;
-			return make_bv(0, tag, target_ptr_bits(), false, pos);
+			return lower_proc_value(e, pos);
 		}
 
 		report_error(pos, "unsupported identifier entity in verification lowering: " + name);
@@ -2247,6 +2410,9 @@ struct Lowerer {
 		::Entity *lhs_ent = ::entity_of_node(lhs);
 		if (lhs_ent != nullptr && lhs_ent->kind == ::Entity_ImportName) {
 			::Entity *sel_ent = ::entity_of_node(node);
+			if (sel_ent == nullptr && sel != nullptr) {
+				sel_ent = ::entity_of_node(sel);
+			}
 			if (sel_ent != nullptr) {
 				if (sel_ent->kind == ::Entity_Constant) {
 					ExprPtr ce = lower_const_exact(sel_ent->Constant.value, sel_ent->type, expected_t, pos, ctx, stmts);
@@ -2258,6 +2424,9 @@ struct Lowerer {
 				if (sel_ent->kind == ::Entity_Variable) {
 					std::string qname = get_entity_pkg_name(sel_ent) + "." + odin_str(sel_ent->token.string);
 					return make_var(qname, lower_type(sel_ent->type, pos), pos);
+				}
+				if (sel_ent->kind == ::Entity_Procedure || sel_ent->kind == ::Entity_ProcGroup) {
+					return lower_proc_value(sel_ent, pos);
 				}
 			}
 			report_error(pos, "unresolved imported selector: " + field_name);
@@ -4080,6 +4249,23 @@ struct Lowerer {
 		case ::BuiltinProc_raw_data: {
 			if (args.count >= 1) {
 				ExprPtr a = lower_expr(ctx, args[0], nullptr, stmts);
+				if (a) {
+					const Type &at = unwrap_ref(a->type);
+					if ((at.kind == TY_DYN_ARRAY || at.kind == TY_FIXED_ARRAY) && unwrap_ref(res_t).kind == TY_SLICE) {
+						ExprPtr zero = make_bv(0, 0, target_int_bits(), true, pos);
+						ExprPtr slen = (at.kind == TY_FIXED_ARRAY)
+							? make_bv(0, at.array_len, target_int_bits(), true, pos)
+							: make_slice_len(a, pos);
+						ExprPtr sub = std::make_shared<Expr>();
+						sub->kind = EX_SLICE_SUB;
+						sub->type = unwrap_ref(res_t);
+						sub->pos = pos;
+						sub->args.push_back(a);
+						sub->args.push_back(zero);
+						sub->args.push_back(slen);
+						return sub;
+					}
+				}
 				return coerce_to_type(a, res_t, pos);
 			}
 			break;
@@ -4399,6 +4585,12 @@ struct Lowerer {
 		std::vector<ExprPtr> slot_args(param_types.size());
 		std::vector<bool> slot_filled(param_types.size(), false);
 		std::vector<ExprPtr> extra_args;
+		bool is_variadic_pack = (pt != nullptr && pt->kind == ::Type_Proc && pt->Proc.variadic &&
+		                         pt->Proc.variadic_index >= 0 && (size_t)pt->Proc.variadic_index < param_types.size() &&
+		                         param_types[(size_t)pt->Proc.variadic_index].kind == TY_SLICE &&
+		                         call_node->CallExpr.ellipsis.kind == ::Token_Invalid);
+		size_t var_idx = is_variadic_pack ? (size_t)pt->Proc.variadic_index : 0;
+		std::vector<ExprPtr> variadic_elems;
 		std::vector<std::string> mod_vars;
 		std::unordered_set<std::string> mod_seen;
 		std::vector<PtrArgTarget> ptr_targets;
@@ -4423,6 +4615,13 @@ struct Lowerer {
 				}
 			}
 			if (arg != nullptr && arg->tav.mode == ::Addressing_Type) {
+				continue;
+			}
+			if (!has_named && is_variadic_pack && param_idx >= var_idx) {
+				const Type *ehint = param_types[var_idx].elem ? param_types[var_idx].elem.get() : nullptr;
+				ExprPtr ev = lower_expr(ctx, arg, ehint, stmts);
+				if (ehint != nullptr) ev = coerce_to_type(ev, *ehint, pos);
+				variadic_elems.push_back(ev);
 				continue;
 			}
 			if (!has_named) {
@@ -4506,6 +4705,16 @@ struct Lowerer {
 			}
 		}
 
+		if (is_variadic_pack && !slot_filled[var_idx]) {
+			ExprPtr mk = std::make_shared<Expr>();
+			mk->kind = EX_SLICE_MK;
+			mk->type = param_types[var_idx];
+			mk->pos = pos;
+			mk->args = std::move(variadic_elems);
+			slot_args[var_idx] = mk;
+			slot_filled[var_idx] = true;
+		}
+
 		std::vector<ExprPtr> lowered_args;
 		lowered_args.reserve(slot_args.size() + extra_args.size());
 		for (size_t k = 0; k < slot_args.size(); k++) {
@@ -4578,7 +4787,9 @@ struct Lowerer {
 		::Ast *proc_ast = ::unparen_expr(node->CallExpr.proc);
 
 		if (proc_ast->tav.mode == ::Addressing_Type) {
-			Type dst = lower_type(::type_of_expr(node), pos);
+			::Type *dst_ot = ::type_of_expr(node);
+			if (dst_ot == nullptr || dst_ot->kind == ::Type_Invalid) dst_ot = proc_ast->tav.type;
+			Type dst = lower_type(dst_ot, pos);
 			if (dst.kind == TY_UNIT) dst = lower_type(proc_ast->tav.type, pos);
 			if (node->CallExpr.args.count != 1) {
 				report_error(pos, "type conversion expects 1 argument");
@@ -4586,6 +4797,8 @@ struct Lowerer {
 			}
 			ExprPtr arg = lower_expr(ctx, node->CallExpr.args[0], &dst, stmts);
 			Type src_t = arg ? arg->type : Type::make_unit();
+			ExprPtr ptr_res = try_lower_ptr_reinterpret_cast(ctx, node->CallExpr.args[0], arg, dst_ot, dst, stmts, pos);
+			if (ptr_res) return ptr_res;
 			ExprPtr cast_e = coerce_to_type(arg, dst, pos);
 			emit_enum_valid_check(ctx, cast_e, src_t, dst, stmts, pos);
 			if (!ctx->in_contract && stmts != nullptr) {
@@ -4658,6 +4871,17 @@ struct Lowerer {
 			std::vector<ExprPtr> slot_args(nparams);
 			std::vector<bool> slot_filled(nparams, false);
 			std::vector<ExprPtr> extra_args;
+			bool is_variadic_pack = false;
+			size_t var_idx = 0;
+			Type var_slice_t = Type::make_unit();
+			if (pt != nullptr && pt->kind == ::Type_Proc && pt->Proc.variadic &&
+			    pt->Proc.variadic_index >= 0 && (size_t)pt->Proc.variadic_index < nparams &&
+			    node->CallExpr.ellipsis.kind == ::Token_Invalid) {
+				var_idx = (size_t)pt->Proc.variadic_index;
+				var_slice_t = lower_type(pt->Proc.params->Tuple.variables[(isize)var_idx]->type, pos);
+				if (var_slice_t.kind == TY_SLICE) is_variadic_pack = true;
+			}
+			std::vector<ExprPtr> variadic_elems;
 			size_t p_idx = 0;
 			for (isize i = 0; i < node->CallExpr.args.count; i++) {
 				::Ast *raw_arg = node->CallExpr.args[i];
@@ -4680,6 +4904,13 @@ struct Lowerer {
 					}
 				}
 				if (arg != nullptr && arg->tav.mode == ::Addressing_Type) continue;
+				if (!has_named && is_variadic_pack && p_idx >= var_idx) {
+					const Type *ehint = var_slice_t.elem ? var_slice_t.elem.get() : nullptr;
+					ExprPtr ev = lower_expr(ctx, arg, ehint, stmts);
+					if (ehint != nullptr) ev = coerce_to_type(ev, *ehint, pos);
+					variadic_elems.push_back(ev);
+					continue;
+				}
 				if (!has_named) cur_pi = p_idx++;
 				Type ph = Type::make_unit();
 				if (cur_pi < nparams) {
@@ -4693,6 +4924,15 @@ struct Lowerer {
 				} else {
 					extra_args.push_back(ae);
 				}
+			}
+			if (is_variadic_pack && !slot_filled[var_idx]) {
+				ExprPtr mk = std::make_shared<Expr>();
+				mk->kind = EX_SLICE_MK;
+				mk->type = var_slice_t;
+				mk->pos = pos;
+				mk->args = std::move(variadic_elems);
+				slot_args[var_idx] = mk;
+				slot_filled[var_idx] = true;
 			}
 			std::vector<ExprPtr> lowered_args;
 			for (size_t k = 0; k < nparams; k++) {
@@ -5547,9 +5787,11 @@ struct Lowerer {
 		if (!vd.is_mutable) {
 			for (isize i = 0; i < vd.names.count; i++) {
 				if (::is_blank_ident(vd.names[i])) continue;
+				::Entity *ce = ::entity_of_node(vd.names[i]);
+				if (ce != nullptr && ce->kind == ::Entity_TypeName) continue;
 				std::string name = odin_str(vd.names[i]->Ident.token.string);
 				if (i < vd.values.count && vd.values[i] != nullptr) {
-					if (vd.values[i]->kind == ::Ast_ProcLit) continue;
+					if (vd.values[i]->kind == ::Ast_ProcLit || vd.values[i]->tav.mode == ::Addressing_Type) continue;
 					bool prev = ctx->in_contract;
 					ctx->in_contract = true;
 					std::vector<StmtPtr> dummy;
@@ -5754,6 +5996,16 @@ struct Lowerer {
 					} else {
 						ctx->ptr_aliases.erase(vname);
 					}
+					if (lowered_rhs[i] && lowered_rhs[i]->kind == EX_VAR && !lowered_rhs[i]->name.empty()) {
+						std::unordered_map<std::string, std::string>::const_iterator rvit = ctx->raw_slice_views.find(lowered_rhs[i]->name);
+						if (rvit != ctx->raw_slice_views.end()) {
+							ctx->raw_slice_views[vname] = rvit->second;
+						} else {
+							ctx->raw_slice_views.erase(vname);
+						}
+					} else {
+						ctx->raw_slice_views.erase(vname);
+					}
 				}
 			}
 
@@ -5799,15 +6051,30 @@ struct Lowerer {
 		std::vector<LValueStep> *steps,
 		ExprPtr *leaf_read,
 		std::vector<StmtPtr> *stmts,
-		bool deref_ptr_alias = false
+		bool deref_ptr_alias = false,
+		bool *out_wrote_through_ptr = nullptr
 	) {
 		::Ast *u = ::unparen_expr(lhs);
 		if (u == nullptr) return false;
 		SourcePos pos = make_ast_pos(u);
 
+		if (u->kind == ::Ast_Implicit && u->Implicit.kind == ::Token_context) {
+			std::string cname = "__odin_context";
+			*root_var = cname;
+			if (ctx->local_vars.count(cname) > 0) {
+				*root_type = ctx->local_vars[cname];
+			} else {
+				*root_type = lower_type(::type_of_expr(u), pos);
+				ctx->local_vars[cname] = *root_type;
+			}
+			*leaf_read = make_var(cname, unwrap_ref(*root_type), pos);
+			return true;
+		}
+
 		if (u->kind == ::Ast_Ident) {
 			std::string vname = odin_str(u->Ident.token.string);
 			if (deref_ptr_alias) {
+				if (out_wrote_through_ptr != nullptr) *out_wrote_through_ptr = true;
 				std::unordered_map<std::string, PtrArgTarget>::const_iterator ait = ctx->ptr_aliases.find(vname);
 				if (ait != ctx->ptr_aliases.end() && !ait->second.root_var.empty()) {
 					if (!ait->second.is_exact) {
@@ -5879,15 +6146,49 @@ struct Lowerer {
 		}
 
 		if (u->kind == ::Ast_DerefExpr) {
-			return decompose_lvalue(ctx, u->DerefExpr.expr, root_var, root_type, steps, leaf_read, stmts, true);
+			if (out_wrote_through_ptr != nullptr) *out_wrote_through_ptr = true;
+			::Ast *inner_u = ::unparen_expr(u->DerefExpr.expr);
+			bool is_cast_ptr = (inner_u != nullptr && (
+				inner_u->kind == ::Ast_TypeCast ||
+				inner_u->kind == ::Ast_AutoCast ||
+				(inner_u->kind == ::Ast_CallExpr && ::unparen_expr(inner_u->CallExpr.proc) != nullptr &&
+				 ::unparen_expr(inner_u->CallExpr.proc)->tav.mode == ::Addressing_Type)
+			));
+			if (is_cast_ptr) {
+				ExprPtr pe = lower_expr(ctx, inner_u, nullptr, stmts);
+				if (pe && pe->kind == EX_VAR && !pe->name.empty() && ctx->local_vars.count(pe->name) > 0) {
+					*root_var = pe->name;
+					*root_type = ctx->local_vars[pe->name];
+					*leaf_read = make_var(pe->name, unwrap_ref(*root_type), pos);
+					return true;
+				}
+			}
+			return decompose_lvalue(ctx, u->DerefExpr.expr, root_var, root_type, steps, leaf_read, stmts, true, out_wrote_through_ptr);
 		}
 
 		if (u->kind == ::Ast_SelectorExpr) {
 			::Type *base_ot = ::type_of_expr(u->SelectorExpr.expr);
 			::Type *base_bt = base_ot != nullptr ? ::base_type(base_ot) : nullptr;
 			bool auto_deref = (base_bt != nullptr && base_bt->kind == ::Type_Pointer);
+			if (auto_deref && out_wrote_through_ptr != nullptr) *out_wrote_through_ptr = true;
 			ExprPtr base_val;
-			if (!decompose_lvalue(ctx, u->SelectorExpr.expr, root_var, root_type, steps, &base_val, stmts, auto_deref)) {
+			::Ast *sel_base_u = ::unparen_expr(u->SelectorExpr.expr);
+			bool is_cast_base = auto_deref && sel_base_u != nullptr && (
+				sel_base_u->kind == ::Ast_TypeCast ||
+				sel_base_u->kind == ::Ast_AutoCast ||
+				(sel_base_u->kind == ::Ast_CallExpr && ::unparen_expr(sel_base_u->CallExpr.proc) != nullptr &&
+				 ::unparen_expr(sel_base_u->CallExpr.proc)->tav.mode == ::Addressing_Type)
+			);
+			if (is_cast_base) {
+				ExprPtr pe = lower_expr(ctx, sel_base_u, nullptr, stmts);
+				if (pe && pe->kind == EX_VAR && !pe->name.empty() && ctx->local_vars.count(pe->name) > 0) {
+					*root_var = pe->name;
+					*root_type = ctx->local_vars[pe->name];
+					base_val = make_var(pe->name, unwrap_ref(*root_type), pos);
+				} else {
+					return false;
+				}
+			} else if (!decompose_lvalue(ctx, u->SelectorExpr.expr, root_var, root_type, steps, &base_val, stmts, auto_deref, out_wrote_through_ptr)) {
 				return false;
 			}
 			std::string fname = (u->SelectorExpr.selector != nullptr && u->SelectorExpr.selector->kind == ::Ast_Ident)
@@ -5961,6 +6262,25 @@ struct Lowerer {
 		return false;
 	}
 
+	void havoc_preserving_ptr_nil(FuncCtx *ctx, const std::string &var_name, std::vector<StmtPtr> *stmts, const SourcePos &pos) {
+		std::unordered_map<std::string, Type>::const_iterator vit = ctx->local_vars.find(var_name);
+		if (vit == ctx->local_vars.end()) return;
+		const Type &vt = vit->second;
+		if (vt.kind == TY_REF) {
+			std::string nil_var = var_name + "$is_nil";
+			if (ctx->local_vars.count(nil_var) == 0) {
+				ctx->local_vars[nil_var] = Type::make_bool();
+			}
+			std::string saved_nil = fresh_tmp("raw_nil");
+			ctx->local_vars[saved_nil] = Type::make_bool();
+			stmts->push_back(make_assign_stmt(saved_nil, Type::make_bool(), make_var(nil_var, Type::make_bool(), pos), pos));
+			stmts->push_back(make_havoc_stmt(var_name, vt, pos));
+			stmts->push_back(make_assign_stmt(nil_var, Type::make_bool(), make_var(saved_nil, Type::make_bool(), pos), pos));
+		} else {
+			stmts->push_back(make_havoc_stmt(var_name, vt, pos));
+		}
+	}
+
 	void commit_lvalue_assign(
 		FuncCtx *ctx,
 		const std::string &root_var,
@@ -5968,7 +6288,8 @@ struct Lowerer {
 		const std::vector<LValueStep> &steps,
 		ExprPtr new_leaf_val,
 		std::vector<StmtPtr> *stmts,
-		const SourcePos &pos
+		const SourcePos &pos,
+		bool wrote_through_ptr = false
 	) {
 		ExprPtr cur = new_leaf_val;
 		for (size_t i = steps.size(); i > 0; i--) {
@@ -5998,7 +6319,62 @@ struct Lowerer {
 		if (rit != ctx->local_refinements.end() && rit->second) {
 			emit_refinement_check(ctx, rit->second, root_var, cur, "type refinement for " + root_var, stmts, pos);
 		}
-		stmts->push_back(make_assign_stmt(root_var, unwrap_ref(root_type), cur, pos));
+		bool is_ptr_deref_write = wrote_through_ptr || (!steps.empty() && root_type.kind == TY_REF);
+		Type assign_t = (!is_ptr_deref_write && steps.empty() && root_type.kind == TY_REF)
+			? root_type
+			: unwrap_ref(root_type);
+		stmts->push_back(make_assign_stmt(root_var, assign_t, cur, pos));
+
+		if (is_ptr_deref_write) {
+			std::unordered_map<std::string, std::string>::const_iterator rvit = ctx->raw_slice_views.find(root_var);
+			if (rvit != ctx->raw_slice_views.end()) {
+				std::string backing = rvit->second;
+				std::unordered_map<std::string, Type>::const_iterator bit = ctx->local_vars.find(backing);
+				if (bit != ctx->local_vars.end()) {
+					const Type &bvt = bit->second;
+					const Type &but = unwrap_ref(bvt);
+					if (but.kind == TY_SLICE || but.kind == TY_DYN_ARRAY) {
+						Type len_t = Type::make_bv(target_int_bits(), true);
+						std::string saved_len = fresh_tmp("raw_len");
+						ctx->local_vars[saved_len] = len_t;
+						ExprPtr bvar = make_var(backing, but, pos);
+						stmts->push_back(make_assign_stmt(saved_len, len_t, make_slice_len(bvar, pos), pos));
+						std::string saved_cap;
+						if (but.kind == TY_DYN_ARRAY) {
+							saved_cap = fresh_tmp("raw_cap");
+							ctx->local_vars[saved_cap] = len_t;
+							stmts->push_back(make_assign_stmt(saved_cap, len_t, make_slice_cap(bvar, pos), pos));
+						}
+						havoc_preserving_ptr_nil(ctx, backing, stmts, pos);
+						stmts->push_back(make_assume_stmt(
+							make_binary(BOP_EQ, make_slice_len(bvar, pos), make_var(saved_len, len_t, pos), Type::make_bool(), false, pos),
+							pos
+						));
+						if (!saved_cap.empty()) {
+							stmts->push_back(make_assume_stmt(
+								make_binary(BOP_EQ, make_slice_cap(bvar, pos), make_var(saved_cap, len_t, pos), Type::make_bool(), false, pos),
+								pos
+							));
+						}
+					} else {
+						havoc_preserving_ptr_nil(ctx, backing, stmts, pos);
+					}
+					for (std::unordered_map<std::string, std::string>::const_iterator oit = ctx->raw_slice_views.begin();
+					     oit != ctx->raw_slice_views.end(); ++oit) {
+						if (oit->second == backing && oit->first != root_var) {
+							havoc_preserving_ptr_nil(ctx, oit->first, stmts, pos);
+						}
+					}
+				}
+			}
+		} else {
+			for (std::unordered_map<std::string, std::string>::const_iterator oit = ctx->raw_slice_views.begin();
+			     oit != ctx->raw_slice_views.end(); ++oit) {
+				if (oit->second == root_var && oit->first != root_var) {
+					havoc_preserving_ptr_nil(ctx, oit->first, stmts, pos);
+				}
+			}
+		}
 	}
 
 	void lower_assign_stmt(FuncCtx *ctx, ::Ast *node, std::vector<StmtPtr> *out) {
@@ -6122,6 +6498,8 @@ struct Lowerer {
 			}
 			std::vector<std::pair<std::string, PtrArgTarget>> new_ptr_aliases;
 			std::vector<std::string> erase_ptr_aliases;
+			std::vector<std::pair<std::string, std::string>> new_raw_views;
+			std::vector<std::string> erase_raw_views;
 			for (size_t i = 0; i < rhs_vals.size(); i++) {
 				if (::is_blank_ident(as.lhs[(isize)i])) continue;
 				::Ast *lhs_u = ::unparen_expr(as.lhs[(isize)i]);
@@ -6137,6 +6515,16 @@ struct Lowerer {
 							} else {
 								erase_ptr_aliases.push_back(vn);
 							}
+							if (rhs_vals[i] && rhs_vals[i]->kind == EX_VAR && !rhs_vals[i]->name.empty()) {
+								std::unordered_map<std::string, std::string>::const_iterator rvit = ctx->raw_slice_views.find(rhs_vals[i]->name);
+								if (rvit != ctx->raw_slice_views.end()) {
+									new_raw_views.push_back(std::make_pair(vn, rvit->second));
+								} else {
+									erase_raw_views.push_back(vn);
+								}
+							} else {
+								erase_raw_views.push_back(vn);
+							}
 						}
 					}
 				}
@@ -6147,14 +6535,21 @@ struct Lowerer {
 			for (size_t i = 0; i < new_ptr_aliases.size(); i++) {
 				ctx->ptr_aliases[new_ptr_aliases[i].first] = std::move(new_ptr_aliases[i].second);
 			}
+			for (size_t i = 0; i < erase_raw_views.size(); i++) {
+				ctx->raw_slice_views.erase(erase_raw_views[i]);
+			}
+			for (size_t i = 0; i < new_raw_views.size(); i++) {
+				ctx->raw_slice_views[new_raw_views[i].first] = new_raw_views[i].second;
+			}
 			for (size_t i = 0; i < rhs_vals.size(); i++) {
 				if (::is_blank_ident(as.lhs[(isize)i])) continue;
 				std::string root_var;
 				Type root_type;
 				std::vector<LValueStep> steps;
 				ExprPtr leaf_read;
-				if (decompose_lvalue(ctx, as.lhs[(isize)i], &root_var, &root_type, &steps, &leaf_read, out)) {
-					commit_lvalue_assign(ctx, root_var, root_type, steps, rhs_vals[i], out, pos);
+				bool wrote_through_ptr = false;
+				if (decompose_lvalue(ctx, as.lhs[(isize)i], &root_var, &root_type, &steps, &leaf_read, out, false, &wrote_through_ptr)) {
+					commit_lvalue_assign(ctx, root_var, root_type, steps, rhs_vals[i], out, pos, wrote_through_ptr);
 				}
 			}
 			return;
@@ -6170,7 +6565,8 @@ struct Lowerer {
 		Type root_type;
 		std::vector<LValueStep> steps;
 		ExprPtr cur_val;
-		if (!decompose_lvalue(ctx, as.lhs[0], &root_var, &root_type, &steps, &cur_val, out)) {
+		bool wrote_through_ptr = false;
+		if (!decompose_lvalue(ctx, as.lhs[0], &root_var, &root_type, &steps, &cur_val, out, false, &wrote_through_ptr)) {
 			return;
 		}
 
@@ -6179,10 +6575,10 @@ struct Lowerer {
 			ExprPtr rv = lower_expr(ctx, as.rhs[0], nullptr, &rhs_stmts);
 			if (rhs_stmts.empty()) {
 				ExprPtr res = make_binary(base_op == ::Token_CmpAnd ? BOP_AND : BOP_OR, cur_val, rv, Type::make_bool(), false, pos);
-				commit_lvalue_assign(ctx, root_var, root_type, steps, res, out, pos);
+				commit_lvalue_assign(ctx, root_var, root_type, steps, res, out, pos, wrote_through_ptr);
 			} else {
 				std::vector<StmtPtr> update_stmts = std::move(rhs_stmts);
-				commit_lvalue_assign(ctx, root_var, root_type, steps, rv, &update_stmts, pos);
+				commit_lvalue_assign(ctx, root_var, root_type, steps, rv, &update_stmts, pos, wrote_through_ptr);
 				if (base_op == ::Token_CmpAnd) {
 					out->push_back(make_branch_stmt(cur_val, update_stmts, std::vector<StmtPtr>(), pos));
 				} else {
@@ -6196,7 +6592,7 @@ struct Lowerer {
 		ExprPtr rv = lower_expr(ctx, as.rhs[0], rhint, out);
 		if (rhint != nullptr) rv = coerce_to_type(rv, *rhint, pos);
 		ExprPtr res = lower_binary_op(ctx, base_op, cur_val, rv, cur_val->type, out, pos);
-		commit_lvalue_assign(ctx, root_var, root_type, steps, res, out, pos);
+		commit_lvalue_assign(ctx, root_var, root_type, steps, res, out, pos, wrote_through_ptr);
 	}
 
 	void collect_direct_assigned_idents(::Ast *node, std::unordered_set<std::string> *out) {

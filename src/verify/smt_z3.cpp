@@ -51,14 +51,16 @@ struct ErrorSlotScope {
 };
 
 struct TupleInfo {
+	std::string key;
 	z3::Sort sort;
 	z3::FuncDecl ctor;
 	std::vector<z3::FuncDecl> projs;
 	std::vector<std::string> field_names;
 	std::vector<Type> field_types;
 	bool is_empty_unit;
+	bool is_recursive;
 
-	TupleInfo() : sort(nullptr), ctor(nullptr), is_empty_unit(false) {}
+	TupleInfo() : sort(nullptr), ctor(nullptr), is_empty_unit(false), is_recursive(false) {}
 };
 
 static uint64_t bv_mask64(uint32_t w) {
@@ -397,6 +399,9 @@ struct SmtEncoder {
 	bool has_error;
 
 	std::unordered_map<std::string, TupleInfo> tuple_cache;
+	std::unordered_map<std::string, bool> recursive_type_cache;
+	std::unordered_map<std::string, z3::Ast> rec_defaults;
+	std::unordered_set<z3::Ast> rec_ctor_axioms_emitted;
 	std::unordered_set<std::string> encoding_sorts;
 	std::unordered_map<std::string, z3::Ast> var_asts;
 	std::unordered_map<std::string, Type> var_types;
@@ -639,10 +644,112 @@ struct SmtEncoder {
 		return !check_z3_err();
 	}
 
+	bool type_reaches_key(const Type &cur_in, const std::string &target_key, std::unordered_set<std::string> *vis) {
+		const Type &cur = unwrap_ref(cur_in);
+		if (cur.kind == TY_STRUCT || cur.kind == TY_UNION) {
+			std::string ck = make_type_key(cur);
+			if (ck == target_key) return true;
+			if (!vis->insert(ck).second) return false;
+			if (cur.kind == TY_STRUCT) {
+				const StructDef *def = prog.find_struct(cur.name);
+				if (!def) return false;
+				for (size_t i = 0; i < def->fields.size(); i++) {
+					if (type_reaches_key(def->fields[i].type, target_key, vis)) return true;
+				}
+				return false;
+			}
+			const UnionDef *def = prog.find_union(cur.name);
+			if (!def) return false;
+			for (size_t i = 0; i < def->variants.size(); i++) {
+				if (type_reaches_key(def->variants[i], target_key, vis)) return true;
+			}
+			return false;
+		}
+		if (cur.kind == TY_SLICE || cur.kind == TY_DYN_ARRAY || cur.kind == TY_FIXED_ARRAY) {
+			return cur.elem ? type_reaches_key(*cur.elem, target_key, vis) : false;
+		}
+		if (cur.kind == TY_MAP) {
+			if (cur.key && type_reaches_key(*cur.key, target_key, vis)) return true;
+			if (cur.elem && type_reaches_key(*cur.elem, target_key, vis)) return true;
+			return false;
+		}
+		return false;
+	}
+
+	bool is_recursive_type(const Type &t_in) {
+		const Type &t = unwrap_ref(t_in);
+		if (t.kind != TY_STRUCT && t.kind != TY_UNION) return false;
+		std::string key = make_type_key(t);
+		std::unordered_map<std::string, bool>::const_iterator it = recursive_type_cache.find(key);
+		if (it != recursive_type_cache.end()) return it->second;
+		bool rec = false;
+		std::unordered_set<std::string> vis;
+		if (t.kind == TY_STRUCT) {
+			const StructDef *def = prog.find_struct(t.name);
+			if (def) {
+				for (size_t i = 0; i < def->fields.size(); i++) {
+					if (type_reaches_key(def->fields[i].type, key, &vis)) { rec = true; break; }
+				}
+			}
+		} else {
+			const UnionDef *def = prog.find_union(t.name);
+			if (def) {
+				for (size_t i = 0; i < def->variants.size(); i++) {
+					if (type_reaches_key(def->variants[i], key, &vis)) { rec = true; break; }
+				}
+			}
+		}
+		recursive_type_cache[key] = rec;
+		return rec;
+	}
+
+	z3::FuncDecl get_or_build_rec_proj(const std::string &key, size_t idx) {
+		std::unordered_map<std::string, TupleInfo>::iterator it = tuple_cache.find(key);
+		if (it == tuple_cache.end() || idx >= it->second.field_types.size()) return nullptr;
+		if (it->second.projs[idx] != nullptr) return it->second.projs[idx];
+		Type ft = it->second.field_types[idx];
+		std::string fn = it->second.field_names[idx];
+		z3::Sort dom = it->second.sort;
+		z3::Sort fs = encode_sort(ft);
+		if (!fs) return nullptr;
+		z3::FuncDecl decl = api.mk_func_decl(ctx, mk_sym(key + "::rec_get_" + fn), 1, &dom, fs);
+		tuple_cache[key].projs[idx] = decl;
+		return decl;
+	}
+
+	z3::FuncDecl get_or_build_rec_ctor(const std::string &key) {
+		std::unordered_map<std::string, TupleInfo>::iterator it = tuple_cache.find(key);
+		if (it == tuple_cache.end()) return nullptr;
+		if (it->second.ctor != nullptr) return it->second.ctor;
+		std::vector<Type> ftypes = it->second.field_types;
+		z3::Sort range = it->second.sort;
+		std::vector<z3::Sort> dom;
+		dom.reserve(ftypes.size());
+		for (size_t i = 0; i < ftypes.size(); i++) {
+			z3::Sort fs = encode_sort(ftypes[i]);
+			if (!fs) return nullptr;
+			dom.push_back(fs);
+		}
+		z3::FuncDecl decl = api.mk_func_decl(ctx, mk_sym("rec_mk_" + key), (unsigned)dom.size(), dom.empty() ? nullptr : dom.data(), range);
+		tuple_cache[key].ctor = decl;
+		return decl;
+	}
+
 	z3::Ast mk_tuple_val(const TupleInfo &info, const std::vector<z3::Ast> &fields) {
-		z3::Ast ast = api.mk_app(ctx, info.ctor, (unsigned)fields.size(), fields.data());
+		z3::FuncDecl ctor = info.is_recursive ? get_or_build_rec_ctor(info.key) : info.ctor;
+		if (!ctor) return nullptr;
+		z3::Ast ast = api.mk_app(ctx, ctor, (unsigned)fields.size(), fields.data());
 		if (ast) {
 			tuple_fields[ast] = fields;
+			if (info.is_recursive && quant_depth == 0 && rec_ctor_axioms_emitted.insert(ast).second) {
+				for (size_t i = 0; i < fields.size() && i < info.field_types.size(); i++) {
+					z3::FuncDecl proj = get_or_build_rec_proj(info.key, i);
+					if (proj) {
+						z3::Ast papp = api.mk_app(ctx, proj, 1, &ast);
+						add_assert(api.mk_eq(ctx, papp, fields[i]));
+					}
+				}
+			}
 		}
 		return ast;
 	}
@@ -652,7 +759,9 @@ struct SmtEncoder {
 		if (it != tuple_fields.end() && idx < it->second.size()) {
 			return it->second[idx];
 		}
-		return api.mk_app(ctx, info.projs[idx], 1, &base);
+		z3::FuncDecl proj = info.is_recursive ? get_or_build_rec_proj(info.key, idx) : info.projs[idx];
+		if (!proj) return nullptr;
+		return api.mk_app(ctx, proj, 1, &base);
 	}
 
 	z3::Ast mk_tuple_eq(z3::Ast a, z3::Ast b) {
@@ -714,7 +823,7 @@ struct SmtEncoder {
 		if (depth < 4 && (t.kind == TY_STRUCT || t.kind == TY_UNION || t.kind == TY_SLICE || t.kind == TY_DYN_ARRAY)) {
 			TupleInfo info;
 			if (!get_or_build_tuple(t, &info)) return nullptr;
-			if (!info.is_empty_unit && info.field_types.size() <= 16) {
+			if (!info.is_empty_unit && !info.is_recursive && info.field_types.size() <= 16) {
 				std::vector<z3::Ast> fields;
 				fields.reserve(info.field_types.size());
 				for (size_t i = 0; i < info.field_types.size(); i++) {
@@ -798,6 +907,57 @@ struct SmtEncoder {
 		encoding_sorts.insert(key);
 
 		TupleInfo info;
+		info.key = key;
+		if ((t.kind == TY_STRUCT || t.kind == TY_UNION) && is_recursive_type(t)) {
+			info.is_recursive = true;
+			info.sort = api.mk_uninterpreted_sort(ctx, mk_sym("rec_" + key));
+			if (t.kind == TY_STRUCT) {
+				const StructDef *def = prog.find_struct(t.name);
+				if (!def) {
+					encoding_sorts.erase(key);
+					fail("unknown struct type in SMT encoding: " + t.name);
+					return false;
+				}
+				for (size_t i = 0; i < def->fields.size(); i++) {
+					info.field_names.push_back(def->fields[i].name);
+					info.field_types.push_back(def->fields[i].type);
+				}
+				if (info.field_names.empty()) {
+					info.is_empty_unit = true;
+					info.is_recursive = false;
+					info.sort = api.mk_bv_sort(ctx, 1);
+				}
+			} else {
+				const UnionDef *def = prog.find_union(t.name);
+				if (!def) {
+					encoding_sorts.erase(key);
+					fail("unknown union type in SMT encoding: " + t.name);
+					return false;
+				}
+				if (def->variants.empty()) {
+					info.is_empty_unit = true;
+					info.is_recursive = false;
+					info.sort = api.mk_bv_sort(ctx, 1);
+				} else {
+					info.field_names.push_back("tag");
+					info.field_types.push_back(Type::make_bv(32, false));
+					for (size_t i = 0; i < def->variants.size(); i++) {
+						char vname[32];
+						snprintf(vname, sizeof(vname), "v%zu", i);
+						info.field_names.push_back(vname);
+						info.field_types.push_back(def->variants[i]);
+					}
+				}
+			}
+			info.projs.assign(info.field_names.size(), nullptr);
+			encoding_sorts.erase(key);
+			if (!info.sort || check_z3_err()) {
+				return false;
+			}
+			tuple_cache[key] = info;
+			*out = info;
+			return true;
+		}
 		std::vector<z3::Symbol> field_syms;
 		std::vector<z3::Sort> field_sorts;
 
@@ -1034,6 +1194,13 @@ struct SmtEncoder {
 			TupleInfo info;
 			if (!get_or_build_tuple(t, &info)) return nullptr;
 			if (info.is_empty_unit) return mk_bv_u64(0, 1);
+			if (info.is_recursive) {
+				std::unordered_map<std::string, z3::Ast>::const_iterator dit = rec_defaults.find(info.key);
+				if (dit != rec_defaults.end()) return dit->second;
+				z3::Ast def = api.mk_const(ctx, mk_sym("rec_default_" + info.key), info.sort);
+				rec_defaults[info.key] = def;
+				return def;
+			}
 			std::vector<z3::Ast> args;
 			for (size_t i = 0; i < info.field_types.size(); i++) {
 				z3::Ast dv = mk_default_val(info.field_types[i]);
@@ -1046,6 +1213,17 @@ struct SmtEncoder {
 			TupleInfo info;
 			if (!get_or_build_tuple(t, &info)) return nullptr;
 			if (info.is_empty_unit) return mk_bv_u64(0, 1);
+			if (info.is_recursive) {
+				std::unordered_map<std::string, z3::Ast>::const_iterator dit = rec_defaults.find(info.key);
+				if (dit != rec_defaults.end()) return dit->second;
+				z3::Ast def = api.mk_const(ctx, mk_sym("rec_default_" + info.key), info.sort);
+				rec_defaults[info.key] = def;
+				if (quant_depth == 0 && !info.field_names.empty()) {
+					z3::Ast tag_e = get_tuple_field(def, info, 0);
+					if (tag_e) add_assert(api.mk_eq(ctx, tag_e, mk_bv_u64(0, 32)));
+				}
+				return def;
+			}
 			std::vector<z3::Ast> args;
 			args.push_back(mk_bv_u64(0, 32));
 			for (size_t i = 1; i < info.field_types.size(); i++) {
@@ -1169,11 +1347,13 @@ struct SmtEncoder {
 				add_assert(api.mk_eq(ctx, ast, mk_bv_u64(0, 1)));
 				return;
 			}
-			for (size_t i = 0; i < info.projs.size(); i++) {
+			if (info.is_recursive && depth > 0) return;
+			for (size_t i = 0; i < info.field_types.size(); i++) {
 				const Type &ft = unwrap_ref(info.field_types[i]);
+				if (info.is_recursive && is_recursive_type(ft)) continue;
 				if (ft.kind == TY_ENUM || ft.kind == TY_SLICE || ft.kind == TY_DYN_ARRAY || ft.kind == TY_MAP || ft.kind == TY_STRUCT || ft.kind == TY_UNION) {
 					z3::Ast fv = get_tuple_field(ast, info, i);
-					assert_type_wellformedness(fv, ft, depth + 1);
+					if (fv) assert_type_wellformedness(fv, ft, depth + 1);
 				}
 			}
 		} else if (t.kind == TY_UNION) {
@@ -2978,6 +3158,7 @@ struct SmtEncoder {
 			TupleInfo info;
 			if (!get_or_build_tuple(t, &info)) return "?";
 			if (info.is_empty_unit) return t.name + "{}";
+			if (info.is_recursive) return t.name + "{...}";
 			std::string out = t.name + "{";
 			for (size_t i = 0; i < info.projs.size(); i++) {
 				if (i > 0) out += ", ";
@@ -2991,6 +3172,18 @@ struct SmtEncoder {
 			TupleInfo info;
 			if (!get_or_build_tuple(t, &info)) return "?";
 			if (info.is_empty_unit) return t.name + "{}";
+			if (info.is_recursive) {
+				z3::Ast tag_ast = get_tuple_field(val, info, 0);
+				z3::Ast tag_val = nullptr;
+				uint64_t tag = 0;
+				if (tag_ast && api.model_eval(ctx, model, tag_ast, true, &tag_val) && tag_val &&
+				    api.get_numeral_uint64(ctx, tag_val, &tag)) {
+					char buf[64];
+					snprintf(buf, sizeof(buf), "%llu", (unsigned long long)tag);
+					return t.name + "{tag=" + buf + "}";
+				}
+				return t.name + "{?}";
+			}
 			z3::Ast tag_ast = api.mk_app(ctx, info.projs[0], 1, &val);
 			z3::Ast tag_val = nullptr;
 			uint64_t tag = 0;

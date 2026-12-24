@@ -1167,4 +1167,225 @@ if "$ODIN_BIN" verify "$TMP_DIR/phase4b_pure_icall_neg.odin" -file -verify-z3="$
 fi
 pass "phase4b_pure_icall_neg (indirect call rejected inside #pure)"
 
+cat > "$TMP_DIR/phase4c_pass.odin" << 'EOF'
+#+verify
+package phase4c_pass
+
+import "base:runtime"
+import "core:encoding/json"
+import "core:math/bits"
+
+Hdr :: struct #packed {
+	magic: u32,
+	flags: u32,
+}
+
+Node :: struct {
+	val:      int,
+	children: [dynamic]Node,
+}
+
+take_cb :: proc(cb: proc "contextless" (u32) -> u32, x: u32) -> u32 [
+	#pre cb != nil,
+] {
+	return cb(x)
+}
+
+imported_proc_val_ok :: proc(x: u32) -> u32 {
+	return take_cb(bits.from_be_u32, x)
+}
+
+raw_data_read_ok :: proc(buf: []u8, off: int) -> (ok: bool, magic: u32) [
+	#pre off >= 0 && off <= len(buf) && len(buf) - off >= size_of(Hdr),
+	#post ok == true,
+] {
+	h := (^Hdr)(raw_data(buf[off:]))
+	assert(h != nil)
+	return true, h.magic
+}
+
+raw_data_write_preserves_len :: proc(buf: ^[dynamic]u8, val: Hdr) [
+	#mut buf,
+	#pre len(buf^) >= size_of(Hdr),
+	#post len(buf^) == #old(len(buf^)),
+] {
+	(^Hdr)(raw_data(buf^[:]))^ = val
+}
+
+rawptr_cast_ok :: proc(user: rawptr) -> (r: u32) {
+	if user == nil {
+		return 0
+	}
+	h := cast(^Hdr)user
+	assert(h != nil)
+	return h.magic
+}
+
+rawptr_nil_back_ok :: proc(user: rawptr) -> (r: u32) {
+	h := cast(^Hdr)user
+	if h == nil {
+		return 0
+	}
+	assert(user != nil)
+	return h.flags
+}
+
+var_sum_first :: proc(xs: ..u8) -> (n: int, first: u8) [
+	#pre len(xs) <= 8,
+	#post n == len(xs),
+	#post len(xs) >= 1 => first == xs[0],
+] {
+	if len(xs) == 0 {
+		return 0, 0
+	}
+	return len(xs), xs[0]
+}
+
+variadic_calls_ok :: proc() -> (r: int) [
+	#post r == 10,
+] {
+	n0, _ := var_sum_first()
+	assert(n0 == 0)
+	n3, f3 := var_sum_first(7, 8, 9)
+	assert(n3 == 3 && f3 == 7)
+	return n3 + int(f3)
+}
+
+json_value_ok :: proc(v: json.Value) -> (r: int) [
+	#post r >= 0,
+] {
+	if obj, ok := v.(json.Object); ok {
+		return len(obj)
+	}
+	if arr, ok := v.(json.Array); ok {
+		return len(arr)
+	}
+	return 0
+}
+
+json_wrap_ok :: proc() -> (ok: bool) [
+	#post ok == true,
+] {
+	v: json.Value = json.Integer(42)
+	iv, is_int := v.(json.Integer)
+	assert(is_int && iv == 42)
+	return is_int
+}
+
+rec_struct_ok :: proc(n: Node) -> (r: int) [
+	#post r == 99,
+] {
+	m := n
+	m.val = 99
+	return m.val
+}
+
+context_assign_and_local_struct_ok :: proc(a: runtime.Allocator) -> (r: int) [
+	#post r == 7,
+] {
+	Local_Pair :: struct {
+		x: int,
+		y: int,
+	}
+	saved := context.allocator
+	context.allocator = a
+	defer context.allocator = saved
+	p := Local_Pair{x = 3, y = 4}
+	return p.x + p.y
+}
+
+main :: proc() {
+	_ = imported_proc_val_ok(0x01020304)
+	buf := [8]u8{}
+	ok, _ := raw_data_read_ok(buf[:], 0)
+	if !ok do panic("raw")
+	if variadic_calls_ok() != 10 do panic("var")
+	if !json_wrap_ok() do panic("json")
+	if rec_struct_ok(Node{}) != 99 do panic("node")
+	if context_assign_and_local_struct_ok(context.allocator) != 7 do panic("ctx")
+}
+EOF
+p4c_out="$("$ODIN_BIN" verify "$TMP_DIR/phase4c_pass.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)" || fail "phase4c_pass verify failed: $p4c_out"
+echo "$p4c_out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "phase4c_pass bad summary: $p4c_out"
+"$ODIN_BIN" build "$TMP_DIR/phase4c_pass.odin" -file -verify -verify-z3="$Z3_LIB" -verify-no-cache -out:"$TMP_DIR/phase4c_pass_bin" >/dev/null
+"$TMP_DIR/phase4c_pass_bin"
+pass "phase4c_pass verify + erasure build & run"
+
+cat > "$TMP_DIR/phase4c_neg.odin" << 'EOF'
+#+verify
+package phase4c_neg
+
+import "core:encoding/json"
+
+Hdr :: struct #packed {
+	magic: u32,
+	flags: u32,
+}
+
+Node :: struct {
+	val:      int,
+	children: [dynamic]Node,
+}
+
+bad_raw_cast_oob :: proc(buf: []u8) -> u32 [
+	#pre len(buf) >= 4,
+] {
+	h := (^Hdr)(raw_data(buf))
+	return h.magic
+}
+
+bad_raw_write_stale :: proc(buf: []u8) [
+	#mut buf,
+	#pre len(buf) >= 4,
+	#post buf[0] == 0,
+] {
+	buf[0] = 0
+	p := (^u32)(raw_data(buf))
+	p^ = 0x12345678
+}
+
+bad_rawptr_nil_claim :: proc(user: rawptr) {
+	if user == nil {
+		h := cast(^Hdr)user
+		assert(h != nil)
+	}
+}
+
+var_max4 :: proc(xs: ..u8) -> (r: int) [
+	#pre len(xs) <= 4,
+	#post r == len(xs),
+] {
+	return len(xs)
+}
+
+bad_variadic_pre :: proc() -> int {
+	return var_max4(1, 2, 3, 4, 5)
+}
+
+bad_json_tag_claim :: proc() -> (ok: bool) [
+	#post ok == true,
+] {
+	v: json.Value = json.Integer(42)
+	_, is_obj := v.(json.Object)
+	return is_obj
+}
+
+bad_rec_struct_val :: proc(n: Node) -> (r: int) [
+	#post r == 6,
+] {
+	m := n
+	m.val = 5
+	return m.val
+}
+EOF
+p4cn_json="$("$ODIN_BIN" verify "$TMP_DIR/phase4c_neg.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache -verify-format:json 2>&1 || true)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+for pname in ["bad_raw_cast_oob", "bad_raw_write_stale", "bad_rawptr_nil_claim", "bad_variadic_pre", "bad_json_tag_claim", "bad_rec_struct_val"]:
+    hits = [r for r in d["results"] if r["status"] == "refuted" and pname in r["proc"]]
+    assert hits, (pname, d["results"])
+' "$p4cn_json" || fail "phase4c_neg validation failed: $p4cn_json"
+pass "phase4c_neg (raw_data OOB, raw write stale, rawptr nil, variadic pre, recursive json tag, recursive struct)"
+
 echo "ALL VERIFY TESTS PASSED!"
