@@ -1107,6 +1107,7 @@ gb_internal bool find_or_generate_polymorphic_procedure(CheckerContext *old_c, E
 	}
 
 	d->entity.store(entity);
+	verify_clone_poly_proc_meta(&nctx, base_entity, entity, proc_lit);
 
 	AstFile *file = base_entity->file;
 

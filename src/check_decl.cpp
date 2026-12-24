@@ -513,6 +513,10 @@ gb_internal void check_type_decl(CheckerContext *ctx, Entity *e, Ast *init_expr,
 		verify_set_type_clauses(named, vcl);
 		verify_set_entity_clauses(e, vcl);
 	}
+	if (VerifyDepType *vdt = verify_get_type_dep_type(base)) {
+		verify_set_type_dep_type(named, vdt);
+		verify_set_entity_dep_type(e, vdt);
+	}
 
 	if (decl->type_expr != nullptr) {
 		Type *t = check_type(ctx, decl->type_expr);

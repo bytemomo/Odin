@@ -618,6 +618,7 @@ gb_internal Ast *clone_ast(Ast *node, AstFile *f) {
 		n->AsmDirective.operands = clone_ast_array(n->AsmDirective.operands, f);
 		break;
 	}
+	verify_clone_ast_meta(node, n, f);
 	return n;
 }
 
@@ -4028,6 +4029,13 @@ gb_internal Ast *parse_atom_expr(AstFile *f, Ast *operand, bool lhs) {
 
 		switch (f->curr_token.kind) {
 		case Token_OpenParen:
+			if (verify_is_dep_type_decl_start(f)) {
+				VerifyDepType *dt = verify_try_parse_dep_type(f);
+				if (dt != nullptr) {
+					verify_set_ast_dep_type(operand, dt);
+					break;
+				}
+			}
 			parse_check_or_return(operand, "call expression");
 			operand = parse_call_expr(f, operand);
 			break;

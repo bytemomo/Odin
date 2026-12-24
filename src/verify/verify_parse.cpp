@@ -10,6 +10,10 @@ gb_internal void verify_state_ensure_init_locked(void) {
 	map_init(&global_verify_state.entity_clauses, 64);
 	map_init(&global_verify_state.entity_ghost, 64);
 	map_init(&global_verify_state.type_clauses, 64);
+	map_init(&global_verify_state.ast_dep_types, 64);
+	map_init(&global_verify_state.entity_dep_types, 64);
+	map_init(&global_verify_state.type_dep_types, 64);
+	map_init(&global_verify_state.ast_dep_type_insts, 64);
 	map_init(&global_verify_state.ast_refinement_checked, 64);
 	map_init(&global_verify_state.ast_math_int, 64);
 	global_verify_state.initialized = true;
@@ -250,6 +254,157 @@ gb_internal void verify_set_type_clauses(Type *t, VerifyClauseList *clauses) {
 	mutex_unlock(&global_verify_state.mutex);
 }
 
+gb_internal VerifyDepType *verify_get_ast_dep_type(Ast *node) {
+	if (node == nullptr) return nullptr;
+	mutex_lock(&global_verify_state.mutex);
+	VerifyDepType *res = nullptr;
+	if (global_verify_state.initialized) {
+		VerifyDepType **found = map_get(&global_verify_state.ast_dep_types, node);
+		if (found != nullptr) res = *found;
+	}
+	mutex_unlock(&global_verify_state.mutex);
+	return res;
+}
+
+gb_internal VerifyDepType *verify_get_entity_dep_type(Entity *e) {
+	if (e == nullptr) return nullptr;
+	mutex_lock(&global_verify_state.mutex);
+	VerifyDepType *res = nullptr;
+	if (global_verify_state.initialized) {
+		VerifyDepType **found = map_get(&global_verify_state.entity_dep_types, e);
+		if (found != nullptr) res = *found;
+	}
+	mutex_unlock(&global_verify_state.mutex);
+	return res;
+}
+
+gb_internal VerifyDepType *verify_get_type_dep_type(Type *t) {
+	if (t == nullptr) return nullptr;
+	mutex_lock(&global_verify_state.mutex);
+	VerifyDepType *res = nullptr;
+	if (global_verify_state.initialized) {
+		VerifyDepType **found = map_get(&global_verify_state.type_dep_types, t);
+		if (found != nullptr) res = *found;
+	}
+	mutex_unlock(&global_verify_state.mutex);
+	return res;
+}
+
+gb_internal VerifyDepTypeInst *verify_get_ast_dep_type_inst(Ast *node) {
+	if (node == nullptr) return nullptr;
+	mutex_lock(&global_verify_state.mutex);
+	VerifyDepTypeInst *res = nullptr;
+	if (global_verify_state.initialized) {
+		VerifyDepTypeInst **found = map_get(&global_verify_state.ast_dep_type_insts, node);
+		if (found != nullptr) res = *found;
+	}
+	mutex_unlock(&global_verify_state.mutex);
+	return res;
+}
+
+gb_internal void verify_set_ast_dep_type(Ast *node, VerifyDepType *dt) {
+	if (node == nullptr) return;
+	mutex_lock(&global_verify_state.mutex);
+	verify_state_ensure_init_locked();
+	if (dt == nullptr) map_remove(&global_verify_state.ast_dep_types, node);
+	else map_set(&global_verify_state.ast_dep_types, node, dt);
+	mutex_unlock(&global_verify_state.mutex);
+}
+
+gb_internal void verify_set_entity_dep_type(Entity *e, VerifyDepType *dt) {
+	if (e == nullptr) return;
+	mutex_lock(&global_verify_state.mutex);
+	verify_state_ensure_init_locked();
+	map_set(&global_verify_state.entity_dep_types, e, dt);
+	mutex_unlock(&global_verify_state.mutex);
+}
+
+gb_internal void verify_set_type_dep_type(Type *t, VerifyDepType *dt) {
+	if (t == nullptr) return;
+	mutex_lock(&global_verify_state.mutex);
+	verify_state_ensure_init_locked();
+	map_set(&global_verify_state.type_dep_types, t, dt);
+	mutex_unlock(&global_verify_state.mutex);
+}
+
+gb_internal void verify_set_ast_dep_type_inst(Ast *node, VerifyDepTypeInst *inst) {
+	if (node == nullptr) return;
+	mutex_lock(&global_verify_state.mutex);
+	verify_state_ensure_init_locked();
+	map_set(&global_verify_state.ast_dep_type_insts, node, inst);
+	mutex_unlock(&global_verify_state.mutex);
+}
+
+gb_internal VerifyClauseList *verify_clone_clause_list(VerifyClauseList *src, AstFile *f) {
+	if (src == nullptr) return nullptr;
+	VerifyClauseList *dst = permanent_alloc_item<VerifyClauseList>();
+	*dst = *src;
+	array_init(&dst->items, permanent_allocator(), 0, src->items.count);
+	for (VerifyClause const &it : src->items) {
+		VerifyClause c = it;
+		c.expr = clone_ast(it.expr, f);
+		array_add(&dst->items, c);
+	}
+	dst->depth_expr  = clone_ast(src->depth_expr, f);
+	dst->states_expr = clone_ast(src->states_expr, f);
+	dst->unwind_expr = clone_ast(src->unwind_expr, f);
+	return dst;
+}
+
+gb_internal void verify_clone_ast_meta(Ast *src, Ast *dst, AstFile *f) {
+	if (src == nullptr || dst == nullptr || !global_verify_state.initialized) {
+		return;
+	}
+	VerifyClauseList *cl = verify_get_ast_clauses(src);
+	if (cl != nullptr) {
+		verify_set_ast_clauses(dst, verify_clone_clause_list(cl, f));
+	}
+	VerifyProcKind pk = verify_get_ast_proc_kind(src);
+	if (pk != VerifyProc_None) {
+		verify_set_ast_proc_kind(dst, pk);
+	}
+	if (verify_is_ghost_ast(src)) {
+		verify_set_ast_ghost(dst);
+	}
+	VerifyExprNode *vn = verify_get_ast_expr(src);
+	if (vn != nullptr) {
+		VerifyExprNode *nv = permanent_alloc_item<VerifyExprNode>();
+		*nv = *vn;
+		nv->type_expr    = clone_ast(vn->type_expr, f);
+		nv->range_lo     = clone_ast(vn->range_lo, f);
+		nv->range_hi     = clone_ast(vn->range_hi, f);
+		nv->arg0         = clone_ast(vn->arg0, f);
+		nv->arg1         = clone_ast(vn->arg1, f);
+		nv->max_len_expr = clone_ast(vn->max_len_expr, f);
+		verify_set_ast_expr(dst, nv);
+	}
+	VerifyDepType *dt = verify_get_ast_dep_type(src);
+	if (dt != nullptr) {
+		VerifyDepType *ndt = permanent_alloc_item<VerifyDepType>();
+		array_init(&ndt->params, permanent_allocator(), 0, dt->params.count);
+		for (VerifyDepParam const &dp : dt->params) {
+			VerifyDepParam ndp = dp;
+			ndp.type_expr = clone_ast(dp.type_expr, f);
+			ndp.checked_type = nullptr;
+			array_add(&ndt->params, ndp);
+		}
+		ndt->clauses = verify_clone_clause_list(dt->clauses, f);
+		verify_set_ast_dep_type(dst, ndt);
+	}
+	VerifyDepTypeInst *inst = verify_get_ast_dep_type_inst(src);
+	if (inst != nullptr) {
+		VerifyDepTypeInst *ninst = permanent_alloc_item<VerifyDepTypeInst>();
+		ninst->dep_type = inst->dep_type;
+		ninst->type_entity = inst->type_entity;
+		ninst->args_checked = false;
+		array_init(&ninst->args, permanent_allocator(), 0, inst->args.count);
+		for (Ast *a : inst->args) {
+			array_add(&ninst->args, clone_ast(a, f));
+		}
+		verify_set_ast_dep_type_inst(dst, ninst);
+	}
+}
+
 gb_internal bool verify_is_clause_tag_name(String name) {
 	return name == "pre" ||
 	       name == "post" ||
@@ -376,10 +531,12 @@ gb_internal bool verify_is_type_refinement_start(AstFile *f) {
 	}
 	if (t0.kind == Token_Hash) {
 		Token t1 = peek_token_n(f, idx + 1);
-		if (t1.kind == Token_Ident && verify_is_refinement_directive_name(t1.string)) {
+		if (t1.kind == Token_Ident && (t1.string == "forall" || t1.string == "exists")) {
 			return true;
 		}
-		return false;
+		if (t1.kind != Token_Ident || !verify_is_refinement_directive_name(t1.string)) {
+			return false;
+		}
 	}
 	bool has_explicit_binder = false;
 	if (t0.kind == Token_Ident) {
@@ -1003,4 +1160,105 @@ gb_internal Ast *verify_try_parse_implies(AstFile *f, Ast *lhs) {
 	vn->arg0 = lhs;
 	vn->arg1 = rhs;
 	return verify_make_expr_ast(f, vn);
+}
+
+gb_internal bool verify_is_dep_type_decl_start(AstFile *f) {
+	if (!verify_file_enabled(f) || f->curr_token.kind != Token_OpenParen) {
+		return false;
+	}
+	isize idx = 0;
+	Token t0 = peek_token_n(f, idx);
+	while (verify_token_is_newline_tok(t0)) {
+		idx += 1;
+		t0 = peek_token_n(f, idx);
+	}
+	if (t0.kind != Token_Ident) {
+		return false;
+	}
+	Token t1 = peek_token_n(f, idx + 1);
+	if (t1.kind != Token_Colon && t1.kind != Token_Comma) {
+		return false;
+	}
+	bool saw_colon_at_depth1 = (t1.kind == Token_Colon);
+	isize depth = 1;
+	isize close_idx = -1;
+	for (isize i = idx; i < idx + 256; i++) {
+		Token tk = peek_token_n(f, i);
+		if (tk.kind == Token_EOF || tk.kind == Token_Invalid) {
+			return false;
+		}
+		if (tk.kind == Token_OpenParen) {
+			depth += 1;
+		} else if (tk.kind == Token_CloseParen) {
+			depth -= 1;
+			if (depth == 0) {
+				close_idx = i;
+				break;
+			}
+		} else if (depth == 1 && tk.kind == Token_Colon) {
+			saw_colon_at_depth1 = true;
+		}
+	}
+	if (!saw_colon_at_depth1 || close_idx < 0) {
+		return false;
+	}
+	isize after = close_idx + 1;
+	Token ta = peek_token_n(f, after);
+	while (verify_token_is_newline_tok(ta)) {
+		after += 1;
+		ta = peek_token_n(f, after);
+	}
+	return ta.kind == Token_OpenBracket;
+}
+
+gb_internal VerifyDepType *verify_try_parse_dep_type(AstFile *f) {
+	if (!verify_is_dep_type_decl_start(f)) {
+		return nullptr;
+	}
+	expect_token(f, Token_OpenParen);
+	VerifyDepType *dt = permanent_alloc_item<VerifyDepType>();
+	array_init(&dt->params, permanent_allocator(), 0, 2);
+
+	isize prev_expr_level = f->expr_level;
+	bool prev_allow_type = f->allow_type;
+	f->expr_level = gb_max(prev_expr_level, 0) + 1;
+
+	while (f->curr_token.kind != Token_CloseParen && f->curr_token.kind != Token_EOF) {
+		while (verify_token_is_newline_tok(f->curr_token)) {
+			advance_token(f);
+		}
+		if (f->curr_token.kind == Token_CloseParen) break;
+		Array<Token> names = {};
+		array_init(&names, temporary_allocator(), 0, 2);
+		Token nm = expect_token(f, Token_Ident);
+		array_add(&names, nm);
+		while (allow_token(f, Token_Comma)) {
+			if (f->curr_token.kind == Token_CloseParen) break;
+			Token nm2 = expect_token(f, Token_Ident);
+			array_add(&names, nm2);
+		}
+		expect_token(f, Token_Colon);
+		f->allow_type = true;
+		Ast *t_expr = parse_type(f);
+		f->allow_type = false;
+		for (isize k = 0; k < names.count; k++) {
+			VerifyDepParam dp = {};
+			dp.name = names[k];
+			dp.type_expr = (k == 0) ? t_expr : clone_ast(t_expr, f);
+			array_add(&dt->params, dp);
+		}
+		if (!allow_token(f, Token_Comma)) {
+			break;
+		}
+	}
+
+	f->allow_type = prev_allow_type;
+	f->expr_level = prev_expr_level;
+	expect_token(f, Token_CloseParen);
+
+	verify_skip_newline_for_clause_block(f, true);
+	if (f->curr_token.kind == Token_OpenBracket) {
+		dt->clauses = verify_try_parse_clause_block(f, true);
+	}
+	return dt;
 }

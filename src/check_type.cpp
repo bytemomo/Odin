@@ -5543,6 +5543,9 @@ gb_internal bool check_type_internal(CheckerContext *ctx, Ast *e, Type **type, T
 	case_end;
 
 	case_ast_node(ce, CallExpr, e);
+		if (verify_check_dep_type_inst(ctx, e, type, named_type)) {
+			return true;
+		}
 		Operand o = {};
 		check_expr_or_type(ctx, &o, e);
 		if (o.mode == Addressing_Type) {
@@ -5612,17 +5615,26 @@ gb_internal Type *check_type_expr(CheckerContext *ctx, Ast *e, Type *named_type)
 
 	if (ok) {
 		Ast *ref_node = e;
-		if (ref_node != nullptr && ref_node->kind == Ast_DistinctType && verify_get_ast_clauses(ref_node) == nullptr) {
+		if (ref_node != nullptr && ref_node->kind == Ast_DistinctType &&
+		    verify_get_ast_clauses(ref_node) == nullptr && verify_get_ast_dep_type(ref_node) == nullptr) {
 			ref_node = ref_node->DistinctType.type;
-		} else if (ref_node != nullptr && ref_node->kind == Ast_HelperType && verify_get_ast_clauses(ref_node) == nullptr) {
+		} else if (ref_node != nullptr && ref_node->kind == Ast_HelperType &&
+		           verify_get_ast_clauses(ref_node) == nullptr && verify_get_ast_dep_type(ref_node) == nullptr) {
 			ref_node = ref_node->HelperType.type;
 		}
 		verify_check_attach_type_refinement(ctx, ref_node, type);
+		verify_check_attach_dep_type(ctx, ref_node, type);
 		if (named_type != nullptr) {
 			if (VerifyClauseList *vcl = verify_get_ast_clauses(ref_node)) {
 				verify_set_type_clauses(named_type, vcl);
 				if (named_type->kind == Type_Named && named_type->Named.type_name != nullptr) {
 					verify_set_entity_clauses(named_type->Named.type_name, vcl);
+				}
+			}
+			if (VerifyDepType *vdt = verify_get_ast_dep_type(ref_node)) {
+				verify_set_type_dep_type(named_type, vdt);
+				if (named_type->kind == Type_Named && named_type->Named.type_name != nullptr) {
+					verify_set_entity_dep_type(named_type->Named.type_name, vdt);
 				}
 			}
 		}

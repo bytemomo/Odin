@@ -477,6 +477,7 @@ struct Func {
 	std::vector<ExprPtr>     postconditions;
 	std::vector<std::string> modifies;
 	std::vector<std::string> grows;
+	std::vector<ExprPtr>     grows_exprs;
 	std::vector<ExprPtr>     decreases;
 	bool                     is_wrapping;
 	bool                     is_no_overflow;

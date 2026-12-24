@@ -761,6 +761,12 @@ std::string hash_func_contract(const Func &fn) {
 	for (size_t i = 0; i < fn.grows.size(); i++) {
 		vir_impl::append_str(&buf, fn.grows[i]);
 	}
+	buf.append("]GROWS_E[");
+	vir_impl::append_u64(&buf, (uint64_t)fn.grows_exprs.size());
+	buf.push_back(':');
+	for (size_t i = 0; i < fn.grows_exprs.size(); i++) {
+		vir_impl::canon_expr(fn.grows_exprs[i], &buf);
+	}
 	buf.append("]DEC[");
 	vir_impl::append_u64(&buf, (uint64_t)fn.decreases.size());
 	buf.push_back(':');

@@ -564,22 +564,60 @@ struct VcGenerator {
 			emit_vc(ob, goal, st);
 		}
 
-		for (size_t i = 0; i < fn.grows.size(); i++) {
-			const std::string &gname = fn.grows[i];
-			VarEnv::const_iterator bi = old_env.find(gname);
-			VarEnv::const_iterator ai = st.var_env.find(gname);
-			if (bi == old_env.end() || ai == st.var_env.end() || !bi->second || !ai->second) continue;
-			const Type &gt = unwrap_ref(ai->second->type);
-			if (gt.kind == TY_SLICE || gt.kind == TY_DYN_ARRAY || gt.kind == TY_FIXED_ARRAY) {
-				ExprPtr len_before = make_slice_len(bi->second, eff_pos);
-				ExprPtr len_after = make_slice_len(ai->second, eff_pos);
+		auto check_grows_pair = [&](const std::string &glabel, const ExprPtr &before, const ExprPtr &after) {
+			if (!before || !after) return;
+			const Type &gt = unwrap_ref(after->type);
+			if (gt.kind != TY_SLICE && gt.kind != TY_DYN_ARRAY && gt.kind != TY_FIXED_ARRAY) return;
+			ExprPtr len_before = make_slice_len(before, eff_pos);
+			ExprPtr len_after = make_slice_len(after, eff_pos);
+			{
 				ExprPtr goal = make_binary(BOP_SGE, len_after, len_before, Type::make_bool(), false, eff_pos);
 				Obligation ob;
 				ob.kind = OB_POST;
 				ob.proc_name = proc_display_name();
 				ob.pos = eff_pos;
-				ob.label = "grows " + gname + ": len(" + gname + ") >= len(#old(" + gname + "))";
+				ob.label = "grows " + glabel + ": len(" + glabel + ") >= len(#old(" + glabel + "))";
 				emit_vc(ob, goal, st);
+			}
+			if (gt.elem) {
+				std::string idx_name = "__grows_i";
+				ExprPtr idx_v = make_var(idx_name, Type::make_bv(64, true), eff_pos);
+				ExprPtr elem_before = make_slice_get(before, idx_v, *gt.elem, eff_pos);
+				ExprPtr elem_after = make_slice_get(after, idx_v, *gt.elem, eff_pos);
+				ExprPtr eq = make_binary(BOP_EQ, elem_after, elem_before, Type::make_bool(), false, eff_pos);
+				ExprPtr q = std::make_shared<Expr>();
+				q->kind = EX_FORALL;
+				q->type = Type::make_bool();
+				q->binder = idx_name;
+				q->binder_type = Type::make_bv(64, true);
+				q->is_range_quant = true;
+				q->range_inclusive = false;
+				q->pos = eff_pos;
+				q->args.push_back(make_bv(0, 0, 64, true, eff_pos));
+				q->args.push_back(len_before);
+				q->args.push_back(eq);
+				Obligation ob;
+				ob.kind = OB_POST;
+				ob.proc_name = proc_display_name();
+				ob.pos = eff_pos;
+				ob.label = "grows " + glabel + ": preserves existing elements [0 ..< len(#old(" + glabel + "))]";
+				emit_vc(ob, q, st);
+			}
+		};
+		if (!fn.grows_exprs.empty()) {
+			for (size_t i = 0; i < fn.grows_exprs.size(); i++) {
+				if (!fn.grows_exprs[i]) continue;
+				ExprPtr before = subst_expr(fn.grows_exprs[i], old_env, old_env);
+				ExprPtr after = subst_expr(fn.grows_exprs[i], st.var_env, old_env);
+				check_grows_pair(expr_to_string(fn.grows_exprs[i]), before, after);
+			}
+		} else {
+			for (size_t i = 0; i < fn.grows.size(); i++) {
+				const std::string &gname = fn.grows[i];
+				VarEnv::const_iterator bi = old_env.find(gname);
+				VarEnv::const_iterator ai = st.var_env.find(gname);
+				if (bi == old_env.end() || ai == st.var_env.end()) continue;
+				check_grows_pair(gname, bi->second, ai->second);
 			}
 		}
 
@@ -988,9 +1026,9 @@ struct VcGenerator {
 
 		for (size_t i = 0; i < callee->params.size() && i < s->call_args.size(); i++) {
 			const Param &cp = callee->params[i];
-			bool is_mut = cp.is_mut_ref ||
+			bool is_mut = !callee->is_pure && (cp.is_mut_ref ||
 				str_vec_contains(callee->modifies, cp.name) ||
-				str_vec_contains(callee->grows, cp.name);
+				str_vec_contains(callee->grows, cp.name));
 			if (!is_mut) continue;
 			if (s->call_args[i] && s->call_args[i]->kind == EX_VAR && !s->call_args[i]->name.empty()) {
 				const std::string &caller_var = s->call_args[i]->name;
@@ -1047,16 +1085,47 @@ struct VcGenerator {
 			}
 		}
 
-		for (size_t i = 0; i < callee->grows.size(); i++) {
-			const std::string &gname = callee->grows[i];
-			VarEnv::const_iterator bi = callee_pre_env.find(gname);
-			VarEnv::const_iterator ai = callee_post_env.find(gname);
-			if (bi != callee_pre_env.end() && ai != callee_post_env.end() && bi->second && ai->second) {
-				const Type &gt = unwrap_ref(ai->second->type);
-				if (gt.kind == TY_SLICE || gt.kind == TY_DYN_ARRAY || gt.kind == TY_FIXED_ARRAY) {
-					ExprPtr len_before = make_slice_len(bi->second, eff_pos);
-					ExprPtr len_after = make_slice_len(ai->second, eff_pos);
-					st->add_assume(make_binary(BOP_SGE, len_after, len_before, Type::make_bool(), false, eff_pos));
+		auto assume_grows_pair = [&](const ExprPtr &before, const ExprPtr &after) {
+			if (!before || !after) return;
+			const Type &gt = unwrap_ref(after->type);
+			if (gt.kind != TY_SLICE && gt.kind != TY_DYN_ARRAY && gt.kind != TY_FIXED_ARRAY) return;
+			ExprPtr len_before = make_slice_len(before, eff_pos);
+			ExprPtr len_after = make_slice_len(after, eff_pos);
+			st->add_assume(make_binary(BOP_SGE, len_after, len_before, Type::make_bool(), false, eff_pos));
+			if (gt.elem) {
+				std::string idx_name = "__grows_i";
+				ExprPtr idx_v = make_var(idx_name, Type::make_bv(64, true), eff_pos);
+				ExprPtr elem_before = make_slice_get(before, idx_v, *gt.elem, eff_pos);
+				ExprPtr elem_after = make_slice_get(after, idx_v, *gt.elem, eff_pos);
+				ExprPtr eq = make_binary(BOP_EQ, elem_after, elem_before, Type::make_bool(), false, eff_pos);
+				ExprPtr q = std::make_shared<Expr>();
+				q->kind = EX_FORALL;
+				q->type = Type::make_bool();
+				q->binder = idx_name;
+				q->binder_type = Type::make_bv(64, true);
+				q->is_range_quant = true;
+				q->range_inclusive = false;
+				q->pos = eff_pos;
+				q->args.push_back(make_bv(0, 0, 64, true, eff_pos));
+				q->args.push_back(len_before);
+				q->args.push_back(eq);
+				st->add_assume(q);
+			}
+		};
+		if (!callee->grows_exprs.empty()) {
+			for (size_t i = 0; i < callee->grows_exprs.size(); i++) {
+				if (!callee->grows_exprs[i]) continue;
+				ExprPtr before = subst_expr(callee->grows_exprs[i], callee_pre_env, callee_pre_env);
+				ExprPtr after = subst_expr(callee->grows_exprs[i], callee_post_env, callee_pre_env);
+				assume_grows_pair(before, after);
+			}
+		} else {
+			for (size_t i = 0; i < callee->grows.size(); i++) {
+				const std::string &gname = callee->grows[i];
+				VarEnv::const_iterator bi = callee_pre_env.find(gname);
+				VarEnv::const_iterator ai = callee_post_env.find(gname);
+				if (bi != callee_pre_env.end() && ai != callee_post_env.end()) {
+					assume_grows_pair(bi->second, ai->second);
 				}
 			}
 		}
