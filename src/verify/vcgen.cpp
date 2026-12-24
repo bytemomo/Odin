@@ -100,6 +100,12 @@ static ExprPtr subst_expr_rec(
 	case EX_SLICE_SUB:
 	case EX_SLICE_MK:
 	case EX_SLICE_CAP:
+	case EX_MAP_MK:
+	case EX_MAP_LEN:
+	case EX_MAP_HAS:
+	case EX_MAP_GET:
+	case EX_MAP_SET:
+	case EX_MAP_DEL:
 	case EX_BITSET_IN:
 	case EX_SPEC_CALL:
 	case EX_NO_OVERFLOW:
@@ -489,6 +495,11 @@ struct VcGenerator {
 				ExprPtr lim = make_bv(0, (uint64_t)ud->variants.size(), 32, false);
 				st->add_assume(make_binary(BOP_ULT, tag, lim, Type::make_bool()));
 			}
+			break;
+		}
+		case TY_MAP: {
+			ExprPtr zero = make_bv(0, 0, 64, true);
+			st->add_assume(make_binary(BOP_SGE, make_map_len(val), zero, Type::make_bool()));
 			break;
 		}
 		case TY_BOOL:
@@ -1167,11 +1178,204 @@ struct VcGenerator {
 				if (it != st->var_env.end()) {
 					old_v = it->second;
 				}
+				ExprPtr lo_e = s->sort_lo ? subst_expr(s->sort_lo, st->var_env, old_env) : make_bv(0, 0, 64, true, eff_pos);
+				ExprPtr hi_e = s->sort_hi ? subst_expr(s->sort_hi, st->var_env, old_env) : (old_v ? make_slice_len(old_v, eff_pos) : make_bv(0, 0, 64, true, eff_pos));
 				ExprPtr new_v = havoc_var(st, s->target_var, s->target_type, "sorted", eff_pos);
 				if (old_v && new_v) {
 					ExprPtr old_len = make_slice_len(old_v, eff_pos);
 					ExprPtr new_len = make_slice_len(new_v, eff_pos);
 					st->add_assume(make_binary(BOP_EQ, new_len, old_len, Type::make_bool(), false, eff_pos));
+
+					const Type &st_t = unwrap_ref(new_v->type);
+					if (st_t.elem) {
+						const Type &elem_t = *st_t.elem;
+						if (s->sort_lo) {
+							ExprPtr qi = make_var("__sort_pre_i", Type::make_bv(64, true), eff_pos);
+							ExprPtr q = std::make_shared<Expr>();
+							q->kind = EX_FORALL;
+							q->type = Type::make_bool();
+							q->binder = "__sort_pre_i";
+							q->binder_type = Type::make_bv(64, true);
+							q->is_range_quant = true;
+							q->range_inclusive = false;
+							q->pos = eff_pos;
+							q->args.push_back(make_bv(0, 0, 64, true, eff_pos));
+							q->args.push_back(lo_e);
+							q->args.push_back(make_binary(BOP_EQ, make_slice_get(new_v, qi, elem_t, eff_pos), make_slice_get(old_v, qi, elem_t, eff_pos), Type::make_bool(), false, eff_pos));
+							st->add_assume(q);
+						}
+						if (s->sort_hi) {
+							ExprPtr qi = make_var("__sort_post_i", Type::make_bv(64, true), eff_pos);
+							ExprPtr q = std::make_shared<Expr>();
+							q->kind = EX_FORALL;
+							q->type = Type::make_bool();
+							q->binder = "__sort_post_i";
+							q->binder_type = Type::make_bv(64, true);
+							q->is_range_quant = true;
+							q->range_inclusive = false;
+							q->pos = eff_pos;
+							q->args.push_back(hi_e);
+							q->args.push_back(old_len);
+							q->args.push_back(make_binary(BOP_EQ, make_slice_get(new_v, qi, elem_t, eff_pos), make_slice_get(old_v, qi, elem_t, eff_pos), Type::make_bool(), false, eff_pos));
+							st->add_assume(q);
+						}
+
+						Type key_t = elem_t;
+						bool can_order = false;
+						if (!s->sort_field.empty()) {
+							const Type &uet = unwrap_ref(elem_t);
+							if (uet.kind == TY_STRUCT) {
+								const StructDef *sd = prog.find_struct(uet.name);
+								if (sd) {
+									for (size_t f = 0; f < sd->fields.size(); f++) {
+										if (sd->fields[f].name == s->sort_field) {
+											key_t = sd->fields[f].type;
+											can_order = (key_t.kind == TY_BV || key_t.kind == TY_ENUM || key_t.kind == TY_MATH_INT);
+											break;
+										}
+									}
+								}
+							}
+						} else {
+							can_order = (key_t.kind == TY_BV || key_t.kind == TY_ENUM || key_t.kind == TY_MATH_INT);
+						}
+
+						if (can_order) {
+							ExprPtr si = make_var("__si", Type::make_bv(64, true), eff_pos);
+							ExprPtr sj = make_var("__sj", Type::make_bv(64, true), eff_pos);
+							ExprPtr ei = make_slice_get(new_v, si, elem_t, eff_pos);
+							ExprPtr ej = make_slice_get(new_v, sj, elem_t, eff_pos);
+							ExprPtr ki = s->sort_field.empty() ? ei : make_struct_get(ei, s->sort_field, key_t, eff_pos);
+							ExprPtr kj = s->sort_field.empty() ? ej : make_struct_get(ej, s->sort_field, key_t, eff_pos);
+							BinaryOp ord_op;
+							if (key_t.kind == TY_MATH_INT) {
+								ord_op = s->sort_descending ? BOP_INT_GE : BOP_INT_LE;
+							} else if (key_t.is_signed) {
+								ord_op = s->sort_descending ? BOP_SGE : BOP_SLE;
+							} else {
+								ord_op = s->sort_descending ? BOP_UGE : BOP_ULE;
+							}
+							ExprPtr imp = make_binary(
+								BOP_IMPLIES,
+								make_binary(BOP_SLT, si, sj, Type::make_bool(), false, eff_pos),
+								make_binary(ord_op, ki, kj, Type::make_bool(), false, eff_pos),
+								Type::make_bool(),
+								false,
+								eff_pos
+							);
+							ExprPtr inner_q = std::make_shared<Expr>();
+							inner_q->kind = EX_FORALL;
+							inner_q->type = Type::make_bool();
+							inner_q->binder = "__sj";
+							inner_q->binder_type = Type::make_bv(64, true);
+							inner_q->is_range_quant = true;
+							inner_q->range_inclusive = false;
+							inner_q->pos = eff_pos;
+							inner_q->args.push_back(lo_e);
+							inner_q->args.push_back(hi_e);
+							inner_q->args.push_back(imp);
+
+							ExprPtr outer_q = std::make_shared<Expr>();
+							outer_q->kind = EX_FORALL;
+							outer_q->type = Type::make_bool();
+							outer_q->binder = "__si";
+							outer_q->binder_type = Type::make_bv(64, true);
+							outer_q->is_range_quant = true;
+							outer_q->range_inclusive = false;
+							outer_q->pos = eff_pos;
+							outer_q->args.push_back(lo_e);
+							outer_q->args.push_back(hi_e);
+							outer_q->args.push_back(inner_q);
+							st->add_assume(outer_q);
+						}
+
+						Type perm_t = Type::make_slice(Type::make_bv(64, true));
+						ExprPtr perm = make_fresh_var("sort_perm", "_", perm_t, eff_pos);
+						ExprPtr inv_perm = make_fresh_var("sort_inv", "_", perm_t, eff_pos);
+						st->add_assume(make_binary(BOP_EQ, make_slice_len(perm, eff_pos), old_len, Type::make_bool(), false, eff_pos));
+						st->add_assume(make_binary(BOP_EQ, make_slice_len(inv_perm, eff_pos), old_len, Type::make_bool(), false, eff_pos));
+
+						{
+							ExprPtr pi = make_var("__sp", Type::make_bv(64, true), eff_pos);
+							ExprPtr p_idx = make_slice_get(perm, pi, Type::make_bv(64, true), eff_pos);
+							ExprPtr in_rng = make_binary(
+								BOP_AND,
+								make_binary(BOP_SGE, p_idx, lo_e, Type::make_bool(), false, eff_pos),
+								make_binary(BOP_SLT, p_idx, hi_e, Type::make_bool(), false, eff_pos),
+								Type::make_bool(),
+								false,
+								eff_pos
+							);
+							ExprPtr eq_elem = make_binary(
+								BOP_EQ,
+								make_slice_get(new_v, pi, elem_t, eff_pos),
+								make_slice_get(old_v, p_idx, elem_t, eff_pos),
+								Type::make_bool(),
+								false,
+								eff_pos
+							);
+							ExprPtr bij = make_binary(
+								BOP_EQ,
+								make_slice_get(inv_perm, p_idx, Type::make_bv(64, true), eff_pos),
+								pi,
+								Type::make_bool(),
+								false,
+								eff_pos
+							);
+							ExprPtr pq = std::make_shared<Expr>();
+							pq->kind = EX_FORALL;
+							pq->type = Type::make_bool();
+							pq->binder = "__sp";
+							pq->binder_type = Type::make_bv(64, true);
+							pq->is_range_quant = true;
+							pq->range_inclusive = false;
+							pq->pos = eff_pos;
+							pq->args.push_back(lo_e);
+							pq->args.push_back(hi_e);
+							pq->args.push_back(make_binary(BOP_AND, in_rng, make_binary(BOP_AND, eq_elem, bij, Type::make_bool(), false, eff_pos), Type::make_bool(), false, eff_pos));
+							st->add_assume(pq);
+						}
+						{
+							ExprPtr qi = make_var("__sq", Type::make_bv(64, true), eff_pos);
+							ExprPtr q_idx = make_slice_get(inv_perm, qi, Type::make_bv(64, true), eff_pos);
+							ExprPtr in_rng = make_binary(
+								BOP_AND,
+								make_binary(BOP_SGE, q_idx, lo_e, Type::make_bool(), false, eff_pos),
+								make_binary(BOP_SLT, q_idx, hi_e, Type::make_bool(), false, eff_pos),
+								Type::make_bool(),
+								false,
+								eff_pos
+							);
+							ExprPtr eq_elem = make_binary(
+								BOP_EQ,
+								make_slice_get(old_v, qi, elem_t, eff_pos),
+								make_slice_get(new_v, q_idx, elem_t, eff_pos),
+								Type::make_bool(),
+								false,
+								eff_pos
+							);
+							ExprPtr bij = make_binary(
+								BOP_EQ,
+								make_slice_get(perm, q_idx, Type::make_bv(64, true), eff_pos),
+								qi,
+								Type::make_bool(),
+								false,
+								eff_pos
+							);
+							ExprPtr qq = std::make_shared<Expr>();
+							qq->kind = EX_FORALL;
+							qq->type = Type::make_bool();
+							qq->binder = "__sq";
+							qq->binder_type = Type::make_bv(64, true);
+							qq->is_range_quant = true;
+							qq->range_inclusive = false;
+							qq->pos = eff_pos;
+							qq->args.push_back(lo_e);
+							qq->args.push_back(hi_e);
+							qq->args.push_back(make_binary(BOP_AND, in_rng, make_binary(BOP_AND, eq_elem, bij, Type::make_bool(), false, eff_pos), Type::make_bool(), false, eff_pos));
+							st->add_assume(qq);
+						}
+					}
 				}
 			}
 			break;

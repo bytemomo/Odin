@@ -126,6 +126,12 @@ static void canon_type(const Type &t, std::string *out) {
 	out->push_back(',');
 	append_i64(out, t.bit_set_hi);
 	out->push_back(',');
+	if (t.key) {
+		canon_type(*t.key, out);
+	} else {
+		out->push_back('_');
+	}
+	out->push_back(',');
 	if (t.elem) {
 		canon_type(*t.elem, out);
 	} else {
@@ -214,6 +220,12 @@ static void canon_expr(const ExprPtr &e, std::string *out) {
 	case EX_SLICE_SUB:
 	case EX_SLICE_MK:
 	case EX_SLICE_CAP:
+	case EX_MAP_MK:
+	case EX_MAP_LEN:
+	case EX_MAP_HAS:
+	case EX_MAP_GET:
+	case EX_MAP_SET:
+	case EX_MAP_DEL:
 	case EX_BITSET_IN:
 	case EX_UNION_TAG:
 		break;
@@ -361,6 +373,10 @@ struct DepCollector {
 			if (t.elem) {
 				visit_type(*t.elem);
 			}
+			break;
+		case TY_MAP:
+			if (t.key) visit_type(*t.key);
+			if (t.elem) visit_type(*t.elem);
 			break;
 		case TY_BOOL:
 		case TY_BV:
@@ -536,6 +552,9 @@ std::string type_to_string(const Type &t) {
 	case TY_FIXED_ARRAY:
 		snprintf(buf, sizeof(buf), "[%llu]", (unsigned long long)t.array_len);
 		return std::string(buf) + (t.elem ? type_to_string(*t.elem) : std::string("unit"));
+	case TY_MAP:
+		return "map[" + (t.key ? type_to_string(*t.key) : std::string("unit")) + "]" +
+			(t.elem ? type_to_string(*t.elem) : std::string("unit"));
 	case TY_BIT_SET:
 		snprintf(
 			buf,
@@ -650,6 +669,33 @@ std::string expr_to_string(const ExprPtr &e) {
 		}
 		out += "]";
 		return out;
+	}
+	case EX_MAP_MK:
+		return "map{}";
+	case EX_MAP_LEN: {
+		std::string m = e->args.empty() ? std::string("<null>") : expr_to_string(e->args[0]);
+		return "len(" + m + ")";
+	}
+	case EX_MAP_HAS: {
+		std::string m = e->args.size() > 0 ? expr_to_string(e->args[0]) : std::string("<null>");
+		std::string k = e->args.size() > 1 ? expr_to_string(e->args[1]) : std::string("<null>");
+		return "(" + k + " in " + m + ")";
+	}
+	case EX_MAP_GET: {
+		std::string m = e->args.size() > 0 ? expr_to_string(e->args[0]) : std::string("<null>");
+		std::string k = e->args.size() > 1 ? expr_to_string(e->args[1]) : std::string("<null>");
+		return m + "[" + k + "]";
+	}
+	case EX_MAP_SET: {
+		std::string m = e->args.size() > 0 ? expr_to_string(e->args[0]) : std::string("<null>");
+		std::string k = e->args.size() > 1 ? expr_to_string(e->args[1]) : std::string("<null>");
+		std::string v = e->args.size() > 2 ? expr_to_string(e->args[2]) : std::string("<null>");
+		return m + "[" + k + " = " + v + "]";
+	}
+	case EX_MAP_DEL: {
+		std::string m = e->args.size() > 0 ? expr_to_string(e->args[0]) : std::string("<null>");
+		std::string k = e->args.size() > 1 ? expr_to_string(e->args[1]) : std::string("<null>");
+		return "delete_key(" + m + ", " + k + ")";
 	}
 	case EX_BITSET_IN: {
 		std::string a = e->args.size() > 0 ? expr_to_string(e->args[0]) : std::string("<null>");

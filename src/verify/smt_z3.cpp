@@ -275,6 +275,8 @@ static std::string make_type_key(const Type &t_in) {
 	case TY_FIXED_ARRAY:
 		snprintf(buf, sizeof(buf), "arr_%llu_(", (unsigned long long)t.array_len);
 		return std::string(buf) + (t.elem ? make_type_key(*t.elem) : "unit") + ")";
+	case TY_MAP:
+		return "map_(" + (t.key ? make_type_key(*t.key) : "unit") + "," + (t.elem ? make_type_key(*t.elem) : "unit") + ")";
 	case TY_BIT_SET:
 		snprintf(buf, sizeof(buf), "bset_%u", t.bv_width);
 		return buf;
@@ -487,7 +489,7 @@ struct SmtEncoder {
 
 	z3::Ast mk_tuple_ite(z3::Ast c, z3::Ast tv, z3::Ast fv, const Type &t_in) {
 		const Type &t = unwrap_ref(t_in);
-		if (t.kind == TY_STRUCT || t.kind == TY_UNION || t.kind == TY_SLICE || t.kind == TY_DYN_ARRAY) {
+		if (t.kind == TY_STRUCT || t.kind == TY_UNION || t.kind == TY_SLICE || t.kind == TY_DYN_ARRAY || t.kind == TY_MAP) {
 			TupleInfo info;
 			if (get_or_build_tuple(t, &info) && !info.is_empty_unit) {
 				std::unordered_map<z3::Ast, std::vector<z3::Ast>>::const_iterator itt = tuple_fields.find(tv);
@@ -509,6 +511,24 @@ struct SmtEncoder {
 
 	z3::Ast mk_scalarized_var(const std::string &name, const Type &t_in, int depth, bool use_fresh) {
 		const Type &t = unwrap_ref(t_in);
+		if (depth < 4 && t.kind == TY_MAP && t.key && t.elem) {
+			TupleInfo info;
+			if (!get_or_build_tuple(t, &info)) return nullptr;
+			z3::Sort ks = encode_sort(*t.key);
+			z3::Sort vs = encode_sort(*t.elem);
+			if (!ks || !vs) return nullptr;
+			z3::Sort bv64 = api.mk_bv_sort(ctx, 64);
+			z3::Sort pres_s = api.mk_array_sort(ctx, ks, api.mk_bool_sort(ctx));
+			z3::Sort vals_s = api.mk_array_sort(ctx, ks, vs);
+			std::string n0 = name + "$len";
+			std::string n1 = name + "$present";
+			std::string n2 = name + "$vals";
+			z3::Ast f0 = use_fresh ? api.mk_fresh_const(ctx, n0.c_str(), bv64) : api.mk_const(ctx, mk_sym(n0), bv64);
+			z3::Ast f1 = use_fresh ? api.mk_fresh_const(ctx, n1.c_str(), pres_s) : api.mk_const(ctx, mk_sym(n1), pres_s);
+			z3::Ast f2 = use_fresh ? api.mk_fresh_const(ctx, n2.c_str(), vals_s) : api.mk_const(ctx, mk_sym(n2), vals_s);
+			std::vector<z3::Ast> fields = {f0, f1, f2};
+			return mk_tuple_val(info, fields);
+		}
 		if (depth < 4 && (t.kind == TY_STRUCT || t.kind == TY_UNION || t.kind == TY_SLICE || t.kind == TY_DYN_ARRAY)) {
 			TupleInfo info;
 			if (!get_or_build_tuple(t, &info)) return nullptr;
@@ -685,6 +705,33 @@ struct SmtEncoder {
 			field_sorts.push_back(arr_s);
 			info.field_names.push_back("data");
 			info.field_types.push_back(Type::make_fixed_array(*t.elem, 0));
+		} else if (t.kind == TY_MAP) {
+			if (!t.key || !t.elem) {
+				encoding_sorts.erase(key);
+				fail("map missing key or value type");
+				return false;
+			}
+			z3::Sort ks = encode_sort(*t.key);
+			z3::Sort vs = encode_sort(*t.elem);
+			if (!ks || !vs) {
+				encoding_sorts.erase(key);
+				return false;
+			}
+			z3::Sort bv64 = api.mk_bv_sort(ctx, 64);
+			z3::Sort pres_s = api.mk_array_sort(ctx, ks, api.mk_bool_sort(ctx));
+			z3::Sort vals_s = api.mk_array_sort(ctx, ks, vs);
+			field_syms.push_back(mk_sym(key + "::len"));
+			field_sorts.push_back(bv64);
+			info.field_names.push_back("len");
+			info.field_types.push_back(Type::make_bv(64, true));
+			field_syms.push_back(mk_sym(key + "::present"));
+			field_sorts.push_back(pres_s);
+			info.field_names.push_back("present");
+			info.field_types.push_back(Type::make_unit());
+			field_syms.push_back(mk_sym(key + "::vals"));
+			field_sorts.push_back(vals_s);
+			info.field_names.push_back("vals");
+			info.field_types.push_back(Type::make_unit());
 		} else {
 			encoding_sorts.erase(key);
 			fail("internal error: non-tuple type passed to get_or_build_tuple");
@@ -742,7 +789,8 @@ struct SmtEncoder {
 		case TY_STRUCT:
 		case TY_UNION:
 		case TY_SLICE:
-		case TY_DYN_ARRAY: {
+		case TY_DYN_ARRAY:
+		case TY_MAP: {
 			TupleInfo info;
 			if (!get_or_build_tuple(t, &info)) {
 				return nullptr;
@@ -830,6 +878,18 @@ struct SmtEncoder {
 			if (!elem_def) return nullptr;
 			return api.mk_const_array(ctx, api.mk_bv_sort(ctx, 64), elem_def);
 		}
+		case TY_MAP: {
+			TupleInfo info;
+			if (!get_or_build_tuple(t, &info) || !t.key || !t.elem) return nullptr;
+			z3::Sort ks = encode_sort(*t.key);
+			z3::Ast vdef = mk_default_val(*t.elem);
+			if (!ks || !vdef) return nullptr;
+			z3::Ast zero = mk_bv_u64(0, 64);
+			z3::Ast empty_pres = api.mk_const_array(ctx, ks, api.mk_false(ctx));
+			z3::Ast empty_vals = api.mk_const_array(ctx, ks, vdef);
+			std::vector<z3::Ast> args = {zero, empty_pres, empty_vals};
+			return mk_tuple_val(info, args);
+		}
 		case TY_REF:
 			return nullptr;
 		}
@@ -888,6 +948,11 @@ struct SmtEncoder {
 				z3::Ast cap_ast = get_tuple_field(ast, info, 1);
 				add_assert(api.mk_bvsge(ctx, cap_ast, len_ast));
 			}
+		} else if (t.kind == TY_MAP) {
+			TupleInfo info;
+			if (!get_or_build_tuple(t, &info)) return;
+			z3::Ast len_ast = get_tuple_field(ast, info, 0);
+			add_assert(api.mk_bvsge(ctx, len_ast, mk_bv_u64(0, 64)));
 		} else if (t.kind == TY_STRUCT) {
 			TupleInfo info;
 			if (!get_or_build_tuple(t, &info)) return;
@@ -897,7 +962,7 @@ struct SmtEncoder {
 			}
 			for (size_t i = 0; i < info.projs.size(); i++) {
 				const Type &ft = unwrap_ref(info.field_types[i]);
-				if (ft.kind == TY_ENUM || ft.kind == TY_SLICE || ft.kind == TY_DYN_ARRAY || ft.kind == TY_STRUCT || ft.kind == TY_UNION) {
+				if (ft.kind == TY_ENUM || ft.kind == TY_SLICE || ft.kind == TY_DYN_ARRAY || ft.kind == TY_MAP || ft.kind == TY_STRUCT || ft.kind == TY_UNION) {
 					z3::Ast fv = get_tuple_field(ast, info, i);
 					assert_type_wellformedness(fv, ft, depth + 1);
 				}
@@ -2120,6 +2185,101 @@ struct SmtEncoder {
 			fields.push_back(arr);
 			return mk_tuple_val(info, fields);
 		}
+		case EX_MAP_MK: {
+			return mk_default_val(e->type);
+		}
+		case EX_MAP_LEN: {
+			if (e->args.size() != 1) {
+				fail("EX_MAP_LEN requires 1 argument");
+				return nullptr;
+			}
+			const Type &mt = unwrap_ref(e->args[0]->type);
+			TupleInfo info;
+			if (!get_or_build_tuple(mt, &info)) return nullptr;
+			z3::Ast m = encode_expr(e->args[0]);
+			if (!m) return nullptr;
+			return encode_cast(get_tuple_field(m, info, 0), Type::make_bv(64, true), e->type);
+		}
+		case EX_MAP_HAS: {
+			if (e->args.size() != 2) {
+				fail("EX_MAP_HAS requires 2 arguments");
+				return nullptr;
+			}
+			const Type &mt = unwrap_ref(e->args[0]->type);
+			TupleInfo info;
+			if (!get_or_build_tuple(mt, &info) || !mt.key) return nullptr;
+			z3::Ast m = encode_expr(e->args[0]);
+			z3::Ast k = encode_expr(e->args[1]);
+			if (!m || !k) return nullptr;
+			z3::Ast kc = encode_cast(k, e->args[1]->type, *mt.key);
+			z3::Ast pres = get_tuple_field(m, info, 1);
+			return api.mk_select(ctx, pres, kc);
+		}
+		case EX_MAP_GET: {
+			if (e->args.size() != 2) {
+				fail("EX_MAP_GET requires 2 arguments");
+				return nullptr;
+			}
+			const Type &mt = unwrap_ref(e->args[0]->type);
+			TupleInfo info;
+			if (!get_or_build_tuple(mt, &info) || !mt.key || !mt.elem) return nullptr;
+			z3::Ast m = encode_expr(e->args[0]);
+			z3::Ast k = encode_expr(e->args[1]);
+			if (!m || !k) return nullptr;
+			z3::Ast kc = encode_cast(k, e->args[1]->type, *mt.key);
+			z3::Ast pres = get_tuple_field(m, info, 1);
+			z3::Ast vals = get_tuple_field(m, info, 2);
+			z3::Ast has_k = api.mk_select(ctx, pres, kc);
+			z3::Ast got_v = api.mk_select(ctx, vals, kc);
+			z3::Ast def_v = mk_default_val(*mt.elem);
+			if (!def_v) return nullptr;
+			return mk_tuple_ite(has_k, got_v, def_v, *mt.elem);
+		}
+		case EX_MAP_SET: {
+			if (e->args.size() != 3) {
+				fail("EX_MAP_SET requires 3 arguments");
+				return nullptr;
+			}
+			const Type &mt = unwrap_ref(e->args[0]->type);
+			TupleInfo info;
+			if (!get_or_build_tuple(mt, &info) || !mt.key || !mt.elem) return nullptr;
+			z3::Ast m = encode_expr(e->args[0]);
+			z3::Ast k = encode_expr(e->args[1]);
+			z3::Ast v = encode_expr(e->args[2]);
+			if (!m || !k || !v) return nullptr;
+			z3::Ast kc = encode_cast(k, e->args[1]->type, *mt.key);
+			z3::Ast vc = encode_cast(v, e->args[2]->type, *mt.elem);
+			z3::Ast old_len = get_tuple_field(m, info, 0);
+			z3::Ast old_pres = get_tuple_field(m, info, 1);
+			z3::Ast old_vals = get_tuple_field(m, info, 2);
+			z3::Ast had_k = api.mk_select(ctx, old_pres, kc);
+			z3::Ast new_len = api.mk_ite(ctx, had_k, old_len, api.mk_bvadd(ctx, old_len, mk_bv_u64(1, 64)));
+			z3::Ast new_pres = api.mk_store(ctx, old_pres, kc, api.mk_true(ctx));
+			z3::Ast new_vals = api.mk_store(ctx, old_vals, kc, vc);
+			std::vector<z3::Ast> fields = {new_len, new_pres, new_vals};
+			return mk_tuple_val(info, fields);
+		}
+		case EX_MAP_DEL: {
+			if (e->args.size() != 2) {
+				fail("EX_MAP_DEL requires 2 arguments");
+				return nullptr;
+			}
+			const Type &mt = unwrap_ref(e->args[0]->type);
+			TupleInfo info;
+			if (!get_or_build_tuple(mt, &info) || !mt.key || !mt.elem) return nullptr;
+			z3::Ast m = encode_expr(e->args[0]);
+			z3::Ast k = encode_expr(e->args[1]);
+			if (!m || !k) return nullptr;
+			z3::Ast kc = encode_cast(k, e->args[1]->type, *mt.key);
+			z3::Ast old_len = get_tuple_field(m, info, 0);
+			z3::Ast old_pres = get_tuple_field(m, info, 1);
+			z3::Ast old_vals = get_tuple_field(m, info, 2);
+			z3::Ast had_k = api.mk_select(ctx, old_pres, kc);
+			z3::Ast new_len = api.mk_ite(ctx, had_k, api.mk_bvsub(ctx, old_len, mk_bv_u64(1, 64)), old_len);
+			z3::Ast new_pres = api.mk_store(ctx, old_pres, kc, api.mk_false(ctx));
+			std::vector<z3::Ast> fields = {new_len, new_pres, old_vals};
+			return mk_tuple_val(info, fields);
+		}
 		case EX_BITSET_IN: {
 			if (e->args.size() != 2) {
 				fail("EX_BITSET_IN requires 2 arguments");
@@ -2384,6 +2544,20 @@ struct SmtEncoder {
 			}
 			out += "]";
 			return out;
+		}
+		case TY_MAP: {
+			TupleInfo info;
+			if (!get_or_build_tuple(t, &info)) return "map{?}";
+			z3::Ast len_ast = api.mk_app(ctx, info.projs[0], 1, &val);
+			z3::Ast len_val = nullptr;
+			int64_t len = 0;
+			if (api.model_eval(ctx, model, len_ast, true, &len_val) && len_val &&
+			    api.get_numeral_int64(ctx, len_val, &len)) {
+				char lbuf[64];
+				snprintf(lbuf, sizeof(lbuf), "%lld", (long long)len);
+				return "map[len=" + std::string(lbuf) + "]";
+			}
+			return "map[len=?]";
 		}
 		case TY_FIXED_ARRAY: {
 			if (!t.elem) return "[]";

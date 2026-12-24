@@ -172,57 +172,148 @@ gb_internal int verify_run_checker(Checker *c) {
 	std::string z3_ver_key = z3api.loaded ? z3api.version_str : std::string("none");
 	uint32_t dump_index = 0;
 
+	struct PendingFunc {
+		size_t                   func_idx;
+		std::string              proc_name;
+		std::string              cache_key;
+		bool                     from_cache;
+		uint32_t                 cached_vcs;
+		bool                     is_model;
+		std::vector<VC>          vcs;
+		std::vector<CheckResult> results;
+	};
+
+	struct VcJob {
+		const odin_verify::z3::Api *z3api;
+		const Program *             prog;
+		const VC *                  vc;
+		const SmtOptions *          smt_opts;
+		uint32_t                    dump_idx;
+		CheckResult *               out;
+	};
+
+	auto vc_worker = [](void *data) -> isize {
+		VcJob *job = (VcJob *)data;
+		*job->out = smt_check_vc(*job->z3api, *job->prog, *job->vc, *job->smt_opts, job->dump_idx);
+		return 0;
+	};
+
+	std::vector<PendingFunc> pending;
+	pending.reserve(prog.funcs.size());
+	size_t total_vc_jobs = 0;
+
 	for (size_t i = 0; i < prog.funcs.size(); i++) {
 		const Func &fn = prog.funcs[i];
 		if (fn.kind == FN_SPEC || fn.is_trusted) {
 			continue;
 		}
-
-		std::string proc_name = fn.qualified_name.empty() ? fn.name : fn.qualified_name;
-		std::string cache_key;
+		PendingFunc pf;
+		pf.func_idx = i;
+		pf.proc_name = fn.qualified_name.empty() ? fn.name : fn.qualified_name;
+		pf.from_cache = false;
+		pf.cached_vcs = 0;
+		pf.is_model = (fn.kind == FN_MODEL);
 		if (use_cache) {
-			cache_key = cache_key_for_func(prog, fn, z3_ver_key, flags_digest);
+			pf.cache_key = cache_key_for_func(prog, fn, z3_ver_key, flags_digest);
 			uint32_t cached_vcs = 0;
-			if (cache_lookup(cache_dir, cache_key, &cached_vcs)) {
-				for (uint32_t k = 0; k < cached_vcs; k++) {
-					CheckResult cached;
-					cached.status = CHECK_PROVED;
-					cached.from_cache = true;
-					cached.obligation.kind = (fn.kind == FN_MODEL) ? OB_MODEL_CHECK : OB_POST;
-					cached.obligation.proc_name = proc_name;
-					cached.obligation.pos = fn.pos;
-					cached.obligation.label = "cached";
-					diag_add(&report, cached);
-				}
-				continue;
+			if (cache_lookup(cache_dir, pf.cache_key, &cached_vcs)) {
+				pf.from_cache = true;
+				pf.cached_vcs = cached_vcs;
 			}
 		}
+		if (!pf.from_cache && !pf.is_model) {
+			generate_vcs(prog, fn, &pf.vcs);
+			pf.results.resize(pf.vcs.size());
+			total_vc_jobs += pf.vcs.size();
+		}
+		pending.push_back(std::move(pf));
+	}
 
-		std::vector<CheckResult> fn_results;
-		if (fn.kind == FN_MODEL) {
-			if (fn.model_cfg.is_bmc) {
-				fn_results = mc_run_bmc(z3api, prog, fn, smt_opts);
-			} else {
-				fn_results = mc_run_explicit(prog, fn);
+	std::vector<VcJob> jobs;
+	jobs.reserve(total_vc_jobs);
+	for (size_t i = 0; i < pending.size(); i++) {
+		PendingFunc &pf = pending[i];
+		if (pf.from_cache || pf.is_model) continue;
+		for (size_t j = 0; j < pf.vcs.size(); j++) {
+			VcJob job;
+			job.z3api = &z3api;
+			job.prog = &prog;
+			job.vc = &pf.vcs[j];
+			job.smt_opts = &smt_opts;
+			job.dump_idx = dump_index++;
+			job.out = &pf.results[j];
+			jobs.push_back(job);
+		}
+	}
+
+	struct VcChunk {
+		VcJob *jobs;
+		size_t begin;
+		size_t end;
+	};
+
+	auto vc_chunk_worker = [](void *data) -> isize {
+		VcChunk *chunk = (VcChunk *)data;
+		for (size_t k = chunk->begin; k < chunk->end; k++) {
+			VcJob *job = &chunk->jobs[k];
+			*job->out = smt_check_vc(*job->z3api, *job->prog, *job->vc, *job->smt_opts, job->dump_idx);
+		}
+		return 0;
+	};
+
+	isize pool_threads = global_thread_pool.threads.count;
+	size_t max_workers = pool_threads > 8 ? 8 : (pool_threads > 1 ? (size_t)pool_threads : 1);
+	if (jobs.size() >= 8 && max_workers > 1) {
+		size_t num_chunks = jobs.size() < max_workers ? jobs.size() : max_workers;
+		std::vector<VcChunk> chunks(num_chunks);
+		TaskGroup vc_group = {};
+		for (size_t c_idx = 0; c_idx < num_chunks; c_idx++) {
+			chunks[c_idx].jobs = jobs.data();
+			chunks[c_idx].begin = (c_idx * jobs.size()) / num_chunks;
+			chunks[c_idx].end = ((c_idx + 1) * jobs.size()) / num_chunks;
+			thread_pool_add_task(&vc_group, vc_chunk_worker, &chunks[c_idx]);
+		}
+		thread_pool_wait(&vc_group);
+	} else {
+		for (size_t k = 0; k < jobs.size(); k++) {
+			vc_worker(&jobs[k]);
+		}
+	}
+
+	for (size_t i = 0; i < pending.size(); i++) {
+		PendingFunc &pf = pending[i];
+		const Func &fn = prog.funcs[pf.func_idx];
+		if (pf.from_cache) {
+			for (uint32_t k = 0; k < pf.cached_vcs; k++) {
+				CheckResult cached;
+				cached.status = CHECK_PROVED;
+				cached.from_cache = true;
+				cached.obligation.kind = pf.is_model ? OB_MODEL_CHECK : OB_POST;
+				cached.obligation.proc_name = pf.proc_name;
+				cached.obligation.pos = fn.pos;
+				cached.obligation.label = "cached";
+				diag_add(&report, cached);
 			}
-		} else {
-			std::vector<VC> vcs;
-			generate_vcs(prog, fn, &vcs);
-			for (size_t j = 0; j < vcs.size(); j++) {
-				fn_results.push_back(smt_check_vc(z3api, prog, vcs[j], smt_opts, dump_index++));
+			continue;
+		}
+		if (pf.is_model) {
+			if (fn.model_cfg.is_bmc) {
+				pf.results = mc_run_bmc(z3api, prog, fn, smt_opts);
+			} else {
+				pf.results = mc_run_explicit(prog, fn);
 			}
 		}
 
 		bool all_proved = true;
-		for (size_t j = 0; j < fn_results.size(); j++) {
-			if (fn_results[j].status != CHECK_PROVED) {
+		for (size_t j = 0; j < pf.results.size(); j++) {
+			if (pf.results[j].status != CHECK_PROVED) {
 				all_proved = false;
 			}
-			diag_add(&report, fn_results[j]);
+			diag_add(&report, pf.results[j]);
 		}
 
 		if (all_proved && use_cache) {
-			cache_store(cache_dir, cache_key, (uint32_t)fn_results.size());
+			cache_store(cache_dir, pf.cache_key, (uint32_t)pf.results.size());
 		}
 	}
 

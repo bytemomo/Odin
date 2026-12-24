@@ -29,6 +29,7 @@ enum TypeKind {
 	TY_SLICE,
 	TY_DYN_ARRAY,
 	TY_FIXED_ARRAY,
+	TY_MAP,
 	TY_BIT_SET,
 	TY_REF,
 	TY_UNIT,
@@ -39,6 +40,7 @@ struct Type {
 	uint32_t    bv_width;
 	bool        is_signed;
 	std::string name;
+	std::shared_ptr<Type> key;
 	std::shared_ptr<Type> elem;
 	uint64_t    array_len;
 	int64_t     bit_set_lo;
@@ -70,6 +72,9 @@ struct Type {
 	static Type make_fixed_array(const Type &elem_t, uint64_t len) {
 		Type t; t.kind = TY_FIXED_ARRAY; t.elem = std::make_shared<Type>(elem_t); t.array_len = len; return t;
 	}
+	static Type make_map(const Type &key_t, const Type &val_t) {
+		Type t; t.kind = TY_MAP; t.key = std::make_shared<Type>(key_t); t.elem = std::make_shared<Type>(val_t); return t;
+	}
 	static Type make_bit_set(uint32_t width, int64_t lo, int64_t hi) {
 		Type t; t.kind = TY_BIT_SET; t.bv_width = width; t.bit_set_lo = lo; t.bit_set_hi = hi; return t;
 	}
@@ -82,6 +87,8 @@ struct Type {
 		if (bv_width != o.bv_width || is_signed != o.is_signed) return false;
 		if (name != o.name || array_len != o.array_len) return false;
 		if (bit_set_lo != o.bit_set_lo || bit_set_hi != o.bit_set_hi) return false;
+		if ((bool)key != (bool)o.key) return false;
+		if (key && !key->equals(*o.key)) return false;
 		if ((bool)elem != (bool)o.elem) return false;
 		if (elem && !elem->equals(*o.elem)) return false;
 		return true;
@@ -119,6 +126,12 @@ enum ExprKind {
 	EX_SLICE_SUB,
 	EX_SLICE_MK,
 	EX_SLICE_CAP,
+	EX_MAP_MK,
+	EX_MAP_LEN,
+	EX_MAP_HAS,
+	EX_MAP_GET,
+	EX_MAP_SET,
+	EX_MAP_DEL,
 	EX_BITSET_IN,
 	EX_FORALL,
 	EX_EXISTS,
@@ -323,6 +336,36 @@ inline ExprPtr make_slice_set(const ExprPtr &s, const ExprPtr &idx, const ExprPt
 inline ExprPtr make_slice_sub(const ExprPtr &s, const ExprPtr &lo, const ExprPtr &hi, const Type &slice_t, const SourcePos &pos = SourcePos()) {
 	ExprPtr e = std::make_shared<Expr>();
 	e->kind = EX_SLICE_SUB; e->type = slice_t; e->args.push_back(s); e->args.push_back(lo); e->args.push_back(hi); e->pos = pos;
+	return e;
+}
+inline ExprPtr make_map_mk(const Type &map_t, const SourcePos &pos = SourcePos()) {
+	ExprPtr e = std::make_shared<Expr>();
+	e->kind = EX_MAP_MK; e->type = map_t; e->pos = pos;
+	return e;
+}
+inline ExprPtr make_map_len(const ExprPtr &m, const SourcePos &pos = SourcePos()) {
+	ExprPtr e = std::make_shared<Expr>();
+	e->kind = EX_MAP_LEN; e->type = Type::make_bv(64, true); e->args.push_back(m); e->pos = pos;
+	return e;
+}
+inline ExprPtr make_map_has(const ExprPtr &m, const ExprPtr &k, const SourcePos &pos = SourcePos()) {
+	ExprPtr e = std::make_shared<Expr>();
+	e->kind = EX_MAP_HAS; e->type = Type::make_bool(); e->args.push_back(m); e->args.push_back(k); e->pos = pos;
+	return e;
+}
+inline ExprPtr make_map_get(const ExprPtr &m, const ExprPtr &k, const Type &val_t, const SourcePos &pos = SourcePos()) {
+	ExprPtr e = std::make_shared<Expr>();
+	e->kind = EX_MAP_GET; e->type = val_t; e->args.push_back(m); e->args.push_back(k); e->pos = pos;
+	return e;
+}
+inline ExprPtr make_map_set(const ExprPtr &m, const ExprPtr &k, const ExprPtr &v, const SourcePos &pos = SourcePos()) {
+	ExprPtr e = std::make_shared<Expr>();
+	e->kind = EX_MAP_SET; e->type = m->type; e->args.push_back(m); e->args.push_back(k); e->args.push_back(v); e->pos = pos;
+	return e;
+}
+inline ExprPtr make_map_del(const ExprPtr &m, const ExprPtr &k, const SourcePos &pos = SourcePos()) {
+	ExprPtr e = std::make_shared<Expr>();
+	e->kind = EX_MAP_DEL; e->type = m->type; e->args.push_back(m); e->args.push_back(k); e->pos = pos;
 	return e;
 }
 inline ExprPtr make_spec_call(const std::string &callee, const std::vector<ExprPtr> &args, const Type &ret_t, const SourcePos &pos = SourcePos()) {

@@ -502,6 +502,7 @@ static McValue mc_default_value(const Program &prog, const Type &t_in, int depth
 		}
 		return r;
 	}
+	case TY_MAP:
 	case TY_REF:
 		return McValue::make_unit();
 	}
@@ -1307,6 +1308,15 @@ static std::vector<McValue> mc_eval_expr(
 		}
 		r.cap = r.elems.size();
 		res.push_back(std::move(r));
+		return res;
+	}
+	case EX_MAP_MK:
+	case EX_MAP_LEN:
+	case EX_MAP_HAS:
+	case EX_MAP_GET:
+	case EX_MAP_SET:
+	case EX_MAP_DEL: {
+		err->set_err("map expressions are supported in SMT and #bmc verification, not explicit-state model checking");
 		return res;
 	}
 	case EX_BITSET_IN: {
