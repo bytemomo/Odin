@@ -952,7 +952,19 @@ struct SmtEncoder {
 			TupleInfo info;
 			if (!get_or_build_tuple(t, &info)) return;
 			z3::Ast len_ast = get_tuple_field(ast, info, 0);
-			add_assert(api.mk_bvsge(ctx, len_ast, mk_bv_u64(0, 64)));
+			z3::Ast zero = mk_bv_u64(0, 64);
+			add_assert(api.mk_bvsge(ctx, len_ast, zero));
+			if (t.key) {
+				z3::Sort ks = encode_sort(*t.key);
+				if (ks) {
+					z3::Ast pres_ast = get_tuple_field(ast, info, 1);
+					z3::Ast kv = api.mk_fresh_const(ctx, "mk", ks);
+					z3::App kapp = api.to_app(ctx, kv);
+					z3::Ast sel = api.mk_select(ctx, pres_ast, kv);
+					z3::Ast body = api.mk_implies(ctx, sel, api.mk_bvsgt(ctx, len_ast, zero));
+					add_assert(api.mk_forall_const(ctx, 0, 1, &kapp, 0, nullptr, body));
+				}
+			}
 		} else if (t.kind == TY_STRUCT) {
 			TupleInfo info;
 			if (!get_or_build_tuple(t, &info)) return;
@@ -2253,7 +2265,9 @@ struct SmtEncoder {
 			z3::Ast old_pres = get_tuple_field(m, info, 1);
 			z3::Ast old_vals = get_tuple_field(m, info, 2);
 			z3::Ast had_k = api.mk_select(ctx, old_pres, kc);
-			z3::Ast new_len = api.mk_ite(ctx, had_k, old_len, api.mk_bvadd(ctx, old_len, mk_bv_u64(1, 64)));
+			z3::Ast max_i64 = mk_bv_u64((uint64_t)INT64_MAX, 64);
+			z3::Ast inc_len = api.mk_ite(ctx, api.mk_bvslt(ctx, old_len, max_i64), api.mk_bvadd(ctx, old_len, mk_bv_u64(1, 64)), old_len);
+			z3::Ast new_len = api.mk_ite(ctx, had_k, old_len, inc_len);
 			z3::Ast new_pres = api.mk_store(ctx, old_pres, kc, api.mk_true(ctx));
 			z3::Ast new_vals = api.mk_store(ctx, old_vals, kc, vc);
 			std::vector<z3::Ast> fields = {new_len, new_pres, new_vals};
@@ -2275,7 +2289,9 @@ struct SmtEncoder {
 			z3::Ast old_pres = get_tuple_field(m, info, 1);
 			z3::Ast old_vals = get_tuple_field(m, info, 2);
 			z3::Ast had_k = api.mk_select(ctx, old_pres, kc);
-			z3::Ast new_len = api.mk_ite(ctx, had_k, api.mk_bvsub(ctx, old_len, mk_bv_u64(1, 64)), old_len);
+			z3::Ast zero64 = mk_bv_u64(0, 64);
+			z3::Ast dec_len = api.mk_ite(ctx, api.mk_bvsgt(ctx, old_len, zero64), api.mk_bvsub(ctx, old_len, mk_bv_u64(1, 64)), zero64);
+			z3::Ast new_len = api.mk_ite(ctx, had_k, dec_len, old_len);
 			z3::Ast new_pres = api.mk_store(ctx, old_pres, kc, api.mk_false(ctx));
 			std::vector<z3::Ast> fields = {new_len, new_pres, old_vals};
 			return mk_tuple_val(info, fields);

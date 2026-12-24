@@ -1,0 +1,587 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+ODIN_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
+ODIN_BIN="${ODIN_BIN:-$ODIN_ROOT/odin}"
+Z3_LIB="${ODIN_Z3_LIB:-/workspaces/smelter/build/stage/smelter-0.1.0-linux-x86_64-portable/share/smelter/runtime/lib/libz3.so.4.16}"
+
+TMP_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_DIR"' EXIT
+
+pass() { echo "[PASS] $1"; }
+fail() { echo "[FAIL] $1"; exit 1; }
+
+echo "Using ODIN_BIN=$ODIN_BIN"
+echo "Using Z3_LIB=$Z3_LIB"
+
+# 1. Positive proofs: basic_pass
+out="$("$ODIN_BIN" verify "$SCRIPT_DIR/basic_pass" -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"
+echo "$out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "basic_pass failed: $out"
+pass "basic_pass verify"
+
+# 2. Zero-cost erasure build + run for basic_pass
+"$ODIN_BIN" build "$SCRIPT_DIR/basic_pass" -verify -verify-z3="$Z3_LIB" -verify-no-cache -out:"$TMP_DIR/basic_pass_bin" >/dev/null
+"$TMP_DIR/basic_pass_bin"
+pass "basic_pass erasure build & run"
+
+# 3. Positive proofs: advanced_pass (u128, clz, #mut/#old, #ghost, #trusted, Sorted_Intervals binary search)
+out="$("$ODIN_BIN" verify "$SCRIPT_DIR/advanced_pass" -verify-z3="$Z3_LIB" -verify-no-cache -verify-timeout=5000 2>&1)"
+echo "$out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "advanced_pass failed: $out"
+"$ODIN_BIN" build "$SCRIPT_DIR/advanced_pass" -verify -verify-z3="$Z3_LIB" -verify-no-cache -verify-timeout=5000 -out:"$TMP_DIR/advanced_pass_bin" >/dev/null
+"$TMP_DIR/advanced_pass_bin"
+pass "advanced_pass verify + erasure build & run"
+
+# 4. Negative counterexample tests (text)
+if out="$("$ODIN_BIN" verify "$SCRIPT_DIR/neg_bugs" -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "neg_bugs unexpectedly passed"
+fi
+echo "$out" | grep -q "\[overflow\]" || fail "neg_bugs missing [overflow]"
+echo "$out" | grep -q "\[div-by-zero\]" || fail "neg_bugs missing [div-by-zero]"
+echo "$out" | grep -q "\[shift-bounds\]" || fail "neg_bugs missing [shift-bounds]"
+echo "$out" | grep -q "\[postcondition\]" || fail "neg_bugs missing [postcondition]"
+echo "$out" | grep -q "\[struct-invariant\]" || fail "neg_bugs missing [struct-invariant]"
+echo "$out" | grep -q "\[slice-bounds\]" || fail "neg_bugs missing [slice-bounds]"
+pass "neg_bugs text counterexamples"
+
+# 5. Negative counterexample tests (JSON)
+json_out="$("$ODIN_BIN" verify "$SCRIPT_DIR/neg_bugs" -verify-z3="$Z3_LIB" -verify-no-cache -verify-format=json 2>&1 || true)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is False, d
+assert d["failed"] == 6, d
+kinds = {r["kind"] for r in d["results"] if r["status"] == "refuted"}
+expected = {"overflow", "div-by-zero", "shift-bounds", "postcondition", "struct-invariant", "slice-bounds"}
+assert kinds == expected, (kinds, expected)
+for r in d["results"]:
+    if r["status"] == "refuted":
+        assert len(r["model"]) > 0, r
+' "$json_out" || fail "neg_bugs JSON validation failed: $json_out"
+pass "neg_bugs JSON schema & concrete models"
+
+# 6. Model checker tests (explicit-state + #bmc)
+mc_json="$("$ODIN_BIN" verify "$SCRIPT_DIR/models_test" -verify-z3="$Z3_LIB" -verify-no-cache -verify-format=json 2>&1 || true)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is False, d
+by_proc = {}
+for r in d["results"]:
+    by_proc.setdefault(r["proc"], []).append(r)
+assert all(r["status"] == "proved" for r in by_proc["mc_pass"]), by_proc["mc_pass"]
+assert any(r["status"] == "refuted" and len(r["trace"]) > 0 for r in by_proc["mc_fail"]), by_proc["mc_fail"]
+assert all(r["status"] == "proved" for r in by_proc["bmc_pass"]), by_proc["bmc_pass"]
+assert any(r["status"] == "refuted" and any(m["name"] == "a" and m["value"] == "7" for m in r["model"]) for r in by_proc["bmc_fail"]), by_proc["bmc_fail"]
+' "$mc_json" || fail "models_test validation failed: $mc_json"
+pass "models_test explicit-state & #bmc"
+
+# 7. Cache hit & contract-keyed invalidation tests
+CACHE_DIR="$TMP_DIR/vcache"
+CACHE_PKG="$TMP_DIR/cache_pkg"
+cp -r "$SCRIPT_DIR/cache_test" "$CACHE_PKG"
+
+# 7a. Cold run
+c1="$("$ODIN_BIN" verify "$CACHE_PKG" -verify-z3="$Z3_LIB" -verify-cache="$CACHE_DIR" -verify-format=json 2>&1)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["cached"] == 0 and d["proved"] > 0, d
+' "$c1" || fail "cache cold run failed: $c1"
+
+# 7b. Warm run (all cached with exact obligation count preserved)
+c2="$("$ODIN_BIN" verify "$CACHE_PKG" -verify-z3="$Z3_LIB" -verify-cache="$CACHE_DIR" -verify-format=json 2>&1)"
+python3 -c '
+import json, sys
+d1 = json.loads(sys.argv[1])
+d2 = json.loads(sys.argv[2])
+assert d2["ok"] is True and d2["cached"] == d2["proved"] and d2["proved"] == d1["proved"], (d1, d2)
+' "$c1" "$c2" || fail "cache warm run failed: $c2"
+
+# 7c. Change callee body ONLY (contract unchanged): caller MUST remain cached, helper MUST re-verify
+sed -i 's/return x + 1/return x + 2/' "$CACHE_PKG/main.odin"
+c3="$("$ODIN_BIN" verify "$CACHE_PKG" -verify-z3="$Z3_LIB" -verify-cache="$CACHE_DIR" -verify-format=json 2>&1)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True, d
+caller_res = [r for r in d["results"] if "caller" in r["proc"]]
+helper_res = [r for r in d["results"] if "helper" in r["proc"]]
+assert caller_res and all(r["from_cache"] for r in caller_res), caller_res
+assert helper_res and all(not r["from_cache"] for r in helper_res), helper_res
+' "$c3" || fail "cache body-only edit test failed: $c3"
+
+# 7d. Change callee CONTRACT: BOTH helper and caller MUST re-verify (not cached)
+sed -i 's/r <= x + 10/r <= x + 9/' "$CACHE_PKG/main.odin"
+c4="$("$ODIN_BIN" verify "$CACHE_PKG" -verify-z3="$Z3_LIB" -verify-cache="$CACHE_DIR" -verify-format=json 2>&1)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True, d
+caller_res = [r for r in d["results"] if "caller" in r["proc"]]
+helper_res = [r for r in d["results"] if "helper" in r["proc"]]
+assert caller_res and all(not r["from_cache"] for r in caller_res), caller_res
+assert helper_res and all(not r["from_cache"] for r in helper_res), helper_res
+' "$c4" || fail "cache contract-change invalidation test failed: $c4"
+pass "cache hit & contract-keyed invalidation"
+
+# 8. Non-#+verify backward compatibility
+"$ODIN_BIN" run "$SCRIPT_DIR/non_verify_compat"
+pass "non_verify_compat (spec/proof/model/it as ordinary identifiers)"
+
+# 9. Soundness positive suite (unions, type switch, %%, loop break+decreases, it[i+1], #grows, MC mut/pre, BMC calls)
+out="$("$ODIN_BIN" verify "$SCRIPT_DIR/soundness_pass" -verify-z3="$Z3_LIB" -verify-no-cache -verify-timeout=5000 2>&1)"
+echo "$out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "soundness_pass failed: $out"
+"$ODIN_BIN" build "$SCRIPT_DIR/soundness_pass" -verify -verify-z3="$Z3_LIB" -verify-no-cache -verify-timeout=5000 -out:"$TMP_DIR/soundness_pass_bin" >/dev/null
+"$TMP_DIR/soundness_pass_bin"
+pass "soundness_pass verify + erasure build & run"
+
+# 10. Soundness negative suite (#grows, aliasing, index-aliasing, enum-validity, union-tag, signed-rem overflow, mut refined, #oom)
+sn_json="$("$ODIN_BIN" verify "$SCRIPT_DIR/soundness_neg" -verify-z3="$Z3_LIB" -verify-no-cache -verify-format=json 2>&1 || true)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is False, d
+kinds = {r["kind"] for r in d["results"] if r["status"] == "refuted"}
+expected = {"postcondition", "aliasing", "enum-validity", "union-tag", "overflow", "type-refinement", "assert"}
+assert expected.issubset(kinds), (kinds, expected)
+idx_alias = [r for r in d["results"] if r["status"] == "refuted" and r["kind"] == "aliasing" and "bad_index_alias" in r["proc"]]
+assert idx_alias, d["results"]
+for pname in ["bad_nested_index_alias", "bad_nested_field_alias", "bad_2d_index_alias", "bad_local_ptr_alias"]:
+    hits = [r for r in d["results"] if r["status"] == "refuted" and r["kind"] == "aliasing" and pname in r["proc"]]
+    assert hits, (pname, d["results"])
+havoc_hits = [r for r in d["results"] if r["status"] == "refuted" and r["kind"] == "postcondition" and "bad_nested_havoc" in r["proc"]]
+assert havoc_hits, d["results"]
+' "$sn_json" || fail "soundness_neg validation failed: $sn_json"
+pass "soundness_neg (#grows, aliasing, index-aliasing, enum, union, rem-ovf, mut-refinement, #oom)"
+
+# 11. Compile-time #ghost non-interference and #pure body enforcement
+cat > "$TMP_DIR/reject_ghost.odin" << 'EOF'
+#+verify
+package reject_ghost
+main :: proc() {
+	#ghost g := 1
+	x := g + 1
+	_ = x
+}
+EOF
+if g_out="$("$ODIN_BIN" verify "$TMP_DIR/reject_ghost.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "ghost leak unexpectedly succeeded: $g_out"
+fi
+echo "$g_out" | grep -q "Ghost variable" || fail "ghost leak wrong error: $g_out"
+
+cat > "$TMP_DIR/reject_pure.odin" << 'EOF'
+#+verify
+package reject_pure
+impure :: proc(p: ^u64) [ #mut p ] { p^ = 1 }
+fake_pure :: proc(p: ^u64) -> u64 [ #pure ] { impure(p); return p^ }
+EOF
+if p_out="$("$ODIN_BIN" verify "$TMP_DIR/reject_pure.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "impure call in #pure unexpectedly succeeded: $p_out"
+fi
+echo "$p_out" | grep -q "Impure procedure" || fail "impure #pure wrong error: $p_out"
+pass "compile-time #ghost non-interference & #pure enforcement"
+
+# 12. Spread append fail-loud lowering error
+cat > "$TMP_DIR/reject_spread_append.odin" << 'EOF'
+#+verify
+package reject_spread_append
+bad_spread :: proc(s: ^[dynamic]u64, xs: []u64) [
+	#mut   s,
+	#grows s,
+] {
+	_, _ = append(s, ..xs)
+}
+EOF
+if sp_out="$("$ODIN_BIN" verify "$TMP_DIR/reject_spread_append.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "spread append unexpectedly succeeded: $sp_out"
+fi
+echo "$sp_out" | grep -q "spread append" || fail "spread append wrong error: $sp_out"
+
+cat > "$TMP_DIR/reject_string_append.odin" << 'EOF'
+#+verify
+package reject_string_append
+bad_str :: proc(s: ^[dynamic]u8) [ #mut s ] {
+	_, _ = append(s, "hello")
+}
+EOF
+if str_out="$("$ODIN_BIN" verify "$TMP_DIR/reject_string_append.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "string append unexpectedly succeeded: $str_out"
+fi
+echo "$str_out" | grep -q "string append" || fail "string append wrong error: $str_out"
+pass "spread & string append fail-loud lowering errors"
+
+# 13. #+verify strict enforcement (positive + negative tests)
+cat > "$TMP_DIR/strict_ok.odin" << 'EOF'
+#+verify strict
+package strict_ok
+safe_add :: proc(a, b: u64) -> (r: u64) [
+	#pure,
+	#pre  a <= max(u64) - b,
+	#post r == a + b,
+] {
+	return a + b
+}
+main :: proc() {
+	x := safe_add(10, 20)
+	if x != 30 do panic("bad")
+}
+EOF
+st_ok_out="$("$ODIN_BIN" verify "$TMP_DIR/strict_ok.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"
+echo "$st_ok_out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "strict_ok failed: $st_ok_out"
+"$ODIN_BIN" build "$TMP_DIR/strict_ok.odin" -file -verify -verify-z3="$Z3_LIB" -verify-no-cache -out:"$TMP_DIR/strict_ok_bin" >/dev/null
+"$TMP_DIR/strict_ok_bin"
+
+cat > "$TMP_DIR/strict_reject_trusted.odin" << 'EOF'
+#+verify strict
+package strict_reject_trusted
+escape :: proc(x: u64) -> u64 [ #trusted ] {
+	return x
+}
+EOF
+if st1_out="$("$ODIN_BIN" verify "$TMP_DIR/strict_reject_trusted.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "strict #trusted unexpectedly succeeded: $st1_out"
+fi
+echo "$st1_out" | grep -q "#trusted.*forbidden.*strict" || fail "strict #trusted wrong error: $st1_out"
+
+cat > "$TMP_DIR/strict_reject_transmute.odin" << 'EOF'
+#+verify strict
+package strict_reject_transmute
+bad_tx :: proc(x: i64) -> u64 {
+	return transmute(u64)x
+}
+EOF
+if st2_out="$("$ODIN_BIN" verify "$TMP_DIR/strict_reject_transmute.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "strict transmute unexpectedly succeeded: $st2_out"
+fi
+echo "$st2_out" | grep -q "transmute.*forbidden.*strict" || fail "strict transmute wrong error: $st2_out"
+
+cat > "$TMP_DIR/strict_reject_ptrcast.odin" << 'EOF'
+#+verify strict
+package strict_reject_ptrcast
+bad_ptr :: proc(p: ^u64) -> rawptr {
+	return cast(rawptr)p
+}
+EOF
+if st3_out="$("$ODIN_BIN" verify "$TMP_DIR/strict_reject_ptrcast.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "strict pointer cast unexpectedly succeeded: $st3_out"
+fi
+echo "$st3_out" | grep -q "Pointer or rawptr cast.*forbidden.*strict" || fail "strict pointer cast wrong error: $st3_out"
+
+cat > "$TMP_DIR/strict_reject_callconv.odin" << 'EOF'
+#+verify strict
+package strict_reject_callconv
+f1 :: proc(p: ^u64) -> rawptr { return rawptr(p) }
+f2 :: proc(p: ^u64) -> uintptr { return uintptr(p) }
+f3 :: proc(p: rawptr) -> ^u64 { return auto_cast p }
+EOF
+if st4_out="$("$ODIN_BIN" verify "$TMP_DIR/strict_reject_callconv.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "strict call-syntax/auto_cast pointer casts unexpectedly succeeded: $st4_out"
+fi
+cnt4="$(echo "$st4_out" | grep -c "Pointer or rawptr cast.*forbidden.*strict" || true)"
+[ "$cnt4" -eq 3 ] || fail "strict call-syntax/auto_cast expected 3 errors, got $cnt4: $st4_out"
+
+cat > "$TMP_DIR/strict_reject_anon_and_global.odin" << 'EOF'
+#+verify strict
+package strict_reject_anon_and_global
+g_bad: u64 = transmute(u64)i64(-1)
+f_anon :: proc(x: i64) -> u64 {
+	g := proc(v: i64) -> u64 { return transmute(u64)v }
+	return g(x)
+}
+f_trusted_anon :: proc(x: u64) -> u64 {
+	g := proc(v: u64) -> u64 [ #trusted ] { return v }
+	return g(x)
+}
+helper_err :: proc(p: rawptr) -> (u64, bool) { return 0, true }
+f_or_ret :: proc(p: ^u64) -> (r: u64, ok: bool) {
+	v := helper_err(cast(rawptr)p) or_return
+	return v, true
+}
+EOF
+if st5_out="$("$ODIN_BIN" verify "$TMP_DIR/strict_reject_anon_and_global.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "strict anon/global/or_return unexpectedly succeeded: $st5_out"
+fi
+echo "$st5_out" | grep -q "g_bad" || fail "strict global transmute missing: $st5_out"
+echo "$st5_out" | grep -q "transmute(u64)v" || fail "strict anon transmute missing: $st5_out"
+echo "$st5_out" | grep -q "#trusted.*forbidden.*strict" || fail "strict anon #trusted missing: $st5_out"
+echo "$st5_out" | grep -q "or_return" || fail "strict or_return pointer cast missing: $st5_out"
+pass "#+verify strict enforcement (positive + #trusted/transmute/ptr-cast/anon/global/or_return negatives)"
+
+# 14. Phase 2 positive suite (dependent handles, #grows element preservation, ptr alias write-through & switch/for merge, polymorphic procs, multi-element append)
+p2_out="$("$ODIN_BIN" verify "$SCRIPT_DIR/phase2_pass" -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)" || fail "phase2_pass verify failed: $p2_out"
+echo "$p2_out"
+echo "$p2_out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "phase2_pass verify bad summary: $p2_out"
+"$ODIN_BIN" build "$SCRIPT_DIR/phase2_pass" -out:"$TMP_DIR/phase2_pass_bin" || fail "phase2_pass build failed"
+p2_run="$("$TMP_DIR/phase2_pass_bin")"
+echo "$p2_run" | grep -q "phase2_ok=true u=10 s=50 w=22 l=5" || fail "phase2_pass runtime mismatch: $p2_run"
+pass "phase2_pass verify + erasure build & run"
+
+# 15. Phase 2 negative suite (dep-type OOB, #grows element clobber, conservative alias write, poly bug)
+cat > "$TMP_DIR/p2_neg_dep.odin" << 'EOF'
+#+verify
+package p2_neg_dep
+Value_Id :: distinct u32
+Fn :: struct { values: [dynamic]u64 }
+Valid_Id :: Value_Id(fn: ^Fn) [ int(it) < len(fn.values) ]
+get_val :: proc(fn: ^Fn, id: Valid_Id(fn)) -> u64 { return fn.values[id] }
+bad_caller :: proc(fn: ^Fn, id: Value_Id) -> u64 {
+	return get_val(fn, id)
+}
+EOF
+if out="$("$ODIN_BIN" verify "$TMP_DIR/p2_neg_dep.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "p2_neg_dep unexpectedly passed: $out"
+fi
+echo "$out" | grep -q "refinement" || fail "p2_neg_dep wrong diagnostic: $out"
+
+cat > "$TMP_DIR/p2_neg_grows_clobber.odin" << 'EOF'
+#+verify
+package p2_neg_grows_clobber
+clobber :: proc(arr: ^[dynamic]u64, v: u64) [
+	#mut arr,
+	#grows arr,
+] {
+	_, _ = append(arr, v)
+	if len(arr) > 1 {
+		arr[0] = v + 1
+	}
+}
+EOF
+if out="$("$ODIN_BIN" verify "$TMP_DIR/p2_neg_grows_clobber.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "p2_neg_grows_clobber unexpectedly passed: $out"
+fi
+echo "$out" | grep -q "preserves existing elements" || fail "p2_neg_grows_clobber wrong diagnostic: $out"
+
+cat > "$TMP_DIR/p2_neg_alias_merge.odin" << 'EOF'
+#+verify
+package p2_neg_alias_merge
+Pair :: struct { a: u64, b: u64 }
+bad_merge :: proc(tag: u8) -> u64 {
+	s := Pair{a = 1, b = 2}
+	p := &s.a
+	switch tag {
+	case 1:
+		p = &s.b
+	}
+	p^ = 99
+	return s.a
+}
+EOF
+if out="$("$ODIN_BIN" verify "$TMP_DIR/p2_neg_alias_merge.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "p2_neg_alias_merge unexpectedly passed: $out"
+fi
+echo "$out" | grep -q "conservatively merged pointer alias" || fail "p2_neg_alias_merge wrong diagnostic: $out"
+
+cat > "$TMP_DIR/p2_neg_poly.odin" << 'EOF'
+#+verify
+package p2_neg_poly
+bad_poly :: proc($T: typeid, a: T, b: T) -> (r: T) [
+	#post r >= a && r >= b,
+] {
+	return a
+}
+caller :: proc(x: u32, y: u32) -> u32 {
+	return bad_poly(u32, x, y)
+}
+EOF
+if out="$("$ODIN_BIN" verify "$TMP_DIR/p2_neg_poly.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "p2_neg_poly unexpectedly passed: $out"
+fi
+echo "$out" | grep -q "postcondition" || fail "p2_neg_poly wrong diagnostic: $out"
+pass "phase2_neg (dep-handle OOB, #grows clobber, conservative alias write, poly bug)"
+
+# 16. Phase 3 positive suite (Spec_Map lowering & framing, slice.sort/sort_by sortedness + permutation, parallel VC solving)
+p3_out="$("$ODIN_BIN" verify "$SCRIPT_DIR/phase3_pass" -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)" || fail "phase3_pass verify failed: $p3_out"
+echo "$p3_out"
+echo "$p3_out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "phase3_pass verify bad summary: $p3_out"
+"$ODIN_BIN" build "$SCRIPT_DIR/phase3_pass" -out:"$TMP_DIR/phase3_pass_bin" || fail "phase3_pass build failed"
+p3_run="$("$TMP_DIR/phase3_pass_bin")"
+echo "$p3_run" | grep -q "phase3_ok=true sorted=\[10, 20, 30\]" || fail "phase3_pass runtime mismatch: $p3_run"
+pass "phase3_pass verify + erasure build & run"
+
+# 17. Phase 3 negative suite (map duplicate-key len bug, sort strict-less bug)
+cat > "$TMP_DIR/p3_neg_map.odin" << 'EOF'
+#+verify
+package p3_neg_map
+bad_map_len :: proc(m: ^map[u64]u32, k: u64, v: u32) [
+	#mut m,
+	#pre len(m^) < 1000,
+	#post len(m^) == #old(len(m^)) + 1,
+] {
+	m^[k] = v
+}
+EOF
+if out="$("$ODIN_BIN" verify "$TMP_DIR/p3_neg_map.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "p3_neg_map unexpectedly passed: $out"
+fi
+echo "$out" | grep -q "postcondition" || fail "p3_neg_map wrong diagnostic: $out"
+
+cat > "$TMP_DIR/p3_neg_sort.odin" << 'EOF'
+#+verify
+package p3_neg_sort
+import "core:slice"
+bad_strict_sort :: proc(s: []u64) [
+	#mut s,
+	#post #forall i in 0 ..< len(s): #forall j in 0 ..< len(s): i < j => s[i] < s[j],
+] {
+	slice.sort(s)
+}
+EOF
+if out="$("$ODIN_BIN" verify "$TMP_DIR/p3_neg_sort.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "p3_neg_sort unexpectedly passed: $out"
+fi
+echo "$out" | grep -q "postcondition" || fail "p3_neg_sort wrong diagnostic: $out"
+pass "phase3_neg (map duplicate-key len bug, sort strict-less bug)"
+
+# 18. Soundness regression suite (loop alias rebinding, diff-root/uninit alias merge write+read+append, map len==0/max consistency, unreachable() dead-path proof)
+cat > "$TMP_DIR/reg_loop_alias.odin" << 'EOF'
+#+verify
+package reg_loop_alias
+bad_loop_alias :: proc() -> (res: u64) [ #post res == 2 ] {
+	x: u64 = 1; y: u64 = 2
+	p := &x
+	for i := 0; i < 2; i += 1 [ #inv 0 <= i && i <= 2, #inv y == 2, #decreases 2 - i ] {
+		p^ = 99
+		p = &y
+	}
+	return y
+}
+EOF
+if out="$("$ODIN_BIN" verify "$TMP_DIR/reg_loop_alias.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "reg_loop_alias unexpectedly passed: $out"
+fi
+echo "$out" | grep -q "conservatively merged pointer alias" || fail "reg_loop_alias wrong diagnostic: $out"
+
+cat > "$TMP_DIR/reg_diff_root_write.odin" << 'EOF'
+#+verify
+package reg_diff_root_write
+bad_diff_root :: proc(c: bool) -> (res: u64) [ #post res == 3 ] {
+	x: u64 = 1; y: u64 = 2
+	p := &x
+	if c { p = &y }
+	p^ = 99
+	return x + y
+}
+EOF
+if out="$("$ODIN_BIN" verify "$TMP_DIR/reg_diff_root_write.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "reg_diff_root_write unexpectedly passed: $out"
+fi
+echo "$out" | grep -q "conservatively merged pointer alias" || fail "reg_diff_root_write wrong diagnostic: $out"
+
+cat > "$TMP_DIR/reg_branch_uninit.odin" << 'EOF'
+#+verify
+package reg_branch_uninit
+bad_uninit_branch :: proc(c: bool) -> (res: u64) [ #post res == 3 ] {
+	x: u64 = 1; y: u64 = 2
+	p: ^u64
+	if c { p = &x } else { p = &y }
+	p^ = 99
+	return x + y
+}
+EOF
+if out="$("$ODIN_BIN" verify "$TMP_DIR/reg_branch_uninit.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "reg_branch_uninit unexpectedly passed: $out"
+fi
+echo "$out" | grep -q "conservatively merged pointer alias" || fail "reg_branch_uninit wrong diagnostic: $out"
+
+cat > "$TMP_DIR/reg_stale_read.odin" << 'EOF'
+#+verify
+package reg_stale_read
+bad_stale_read :: proc(c: bool) -> (res: u64) [ #pre !c, #post res == 1 ] {
+	x: u64 = 1; y: u64 = 2
+	p := &x
+	if c { p = &y }
+	x = 50
+	return p^
+}
+EOF
+if out="$("$ODIN_BIN" verify "$TMP_DIR/reg_stale_read.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "reg_stale_read unexpectedly passed: $out"
+fi
+echo "$out" | grep -q "cannot read through conservatively merged pointer alias" || fail "reg_stale_read wrong diagnostic: $out"
+
+cat > "$TMP_DIR/reg_append_alias.odin" << 'EOF'
+#+verify
+package reg_append_alias
+bad_append_alias :: proc() -> (res: int) [ #post res == 0 ] {
+	a: [dynamic]u64; b: [dynamic]u64
+	p := &a
+	p = &b
+	if false { p = &a }
+	_, _ = append(p, 1)
+	return len(a) + len(b)
+}
+EOF
+if out="$("$ODIN_BIN" verify "$TMP_DIR/reg_append_alias.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "reg_append_alias unexpectedly passed: $out"
+fi
+echo "$out" | grep -q "conservatively merged pointer alias" || fail "reg_append_alias wrong diagnostic: $out"
+
+cat > "$TMP_DIR/reg_map_invariants.odin" << 'EOF'
+#+verify
+package reg_map_invariants
+map_zero_has :: proc(m: map[u64]u32, k: u64) [
+	#pre len(m) == 0,
+	#post k not_in m,
+] {}
+map_del_exact :: proc(m: ^map[u64]u32, k: u64) [
+	#mut m,
+	#pre k in m^,
+	#post len(m^) == #old(len(m^)) - 1,
+	#post len(m^) >= 0,
+] {
+	delete_key(m, k)
+}
+EOF
+out="$("$ODIN_BIN" verify "$TMP_DIR/reg_map_invariants.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)" || fail "reg_map_invariants failed: $out"
+echo "$out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "reg_map_invariants bad summary: $out"
+
+cat > "$TMP_DIR/reg_map_max_sat.odin" << 'EOF'
+#+verify
+package reg_map_max_sat
+map_max_not_false :: proc(m: ^map[u64]u32, k: u64, v: u32) [
+	#mut m,
+	#pre len(m^) == max(int) && k not_in m^,
+	#post false,
+] {
+	m^[k] = v
+}
+EOF
+if out="$("$ODIN_BIN" verify "$TMP_DIR/reg_map_max_sat.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "reg_map_max_sat unexpectedly passed: $out"
+fi
+echo "$out" | grep -q "postcondition" || fail "reg_map_max_sat wrong diagnostic: $out"
+
+cat > "$TMP_DIR/reg_unreachable.odin" << 'EOF'
+#+verify
+package reg_unreachable
+ok_unreach :: proc(x: u8) -> (r: u8) [
+	#pure,
+	#pre x == 0 || x == 1,
+	#post r == x,
+] {
+	switch x {
+	case 0: return 0
+	case 1: return 1
+	}
+	unreachable()
+}
+EOF
+out="$("$ODIN_BIN" verify "$TMP_DIR/reg_unreachable.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)" || fail "reg_unreachable failed: $out"
+echo "$out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "reg_unreachable bad summary: $out"
+
+cat > "$TMP_DIR/reg_unreachable_bad.odin" << 'EOF'
+#+verify
+package reg_unreachable_bad
+bad_unreach :: proc(x: u8) -> (r: u8) [ #pure ] {
+	switch x { case 0: return 0 }
+	unreachable()
+}
+EOF
+if out="$("$ODIN_BIN" verify "$TMP_DIR/reg_unreachable_bad.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "reg_unreachable_bad unexpectedly passed: $out"
+fi
+echo "$out" | grep -q "unreachable code reached" || fail "reg_unreachable_bad wrong diagnostic: $out"
+pass "soundness_regressions (loop/diff-root/uninit/read/append aliases, map len==0 & max consistency, unreachable())"
+
+echo "ALL VERIFY TESTS PASSED!"

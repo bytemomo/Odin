@@ -1862,7 +1862,11 @@ struct Lowerer {
 		}
 
 		std::unordered_map<std::string, PtrArgTarget>::const_iterator ait = ctx->ptr_aliases.find(name);
-		if (ait != ctx->ptr_aliases.end() && ait->second.is_exact && !ait->second.root_var.empty()) {
+		if (ait != ctx->ptr_aliases.end() && !ait->second.root_var.empty()) {
+			if (!ait->second.is_exact) {
+				report_error(pos, "cannot read through conservatively merged pointer alias '" + name + "'");
+				return make_unit_lit(pos);
+			}
 			ExprPtr aliased = build_ptr_alias_read(ctx, ait->second, pos);
 			if (aliased) {
 				return aliased;
@@ -2959,8 +2963,23 @@ struct Lowerer {
 		SourcePos pos = make_ast_pos(node);
 		::BuiltinProcId id = (::BuiltinProcId)be->Builtin.id;
 		::Slice<::Ast *> args = node->CallExpr.args;
+		if (id == ::BuiltinProc_unreachable || id == ::BuiltinProc_trap || id == ::BuiltinProc_debug_trap) {
+			if (!ctx->in_contract && stmts != nullptr) {
+				stmts->push_back(make_assert_stmt(
+					OB_ASSERT,
+					ctx->fn ? ctx->fn->name : "",
+					"unreachable code reached",
+					make_bool(false, pos),
+					pos
+				));
+				stmts->push_back(make_assume_stmt(make_bool(false, pos), pos));
+			}
+			return make_unit_lit(pos);
+		}
 		::Type *res_ot = ::type_of_expr(node);
-		Type res_t = (res_ot != nullptr && res_ot->kind != ::Type_Invalid)
+		bool res_ot_valid = (res_ot != nullptr && res_ot->kind != ::Type_Invalid &&
+		                     !(res_ot->kind == ::Type_Basic && res_ot->Basic.kind == ::Basic_Invalid));
+		Type res_t = res_ot_valid
 			? lower_type(res_ot, pos)
 			: (expected_t ? *expected_t : Type::make_bv(target_int_bits(), true));
 
@@ -3287,7 +3306,9 @@ struct Lowerer {
 			if (track_alias) {
 				PtrArgTarget tgt = extract_ptr_arg_target(ctx, arg, ae, stmts, pos, false);
 
-				if (!tgt.root_var.empty()) {
+				if (!tgt.is_exact && tgt.root_var == "<ambiguous>") {
+					report_error(pos, "cannot pass conservatively merged pointer alias to mutating call '" + callee_name + "'");
+				} else if (!tgt.root_var.empty()) {
 					if (mod_seen.insert(tgt.root_var).second) {
 						mod_vars.push_back(tgt.root_var);
 					}
@@ -4408,14 +4429,101 @@ struct Lowerer {
 		commit_lvalue_assign(ctx, root_var, root_type, steps, res, out, pos);
 	}
 
+	void collect_direct_assigned_idents(::Ast *node, std::unordered_set<std::string> *out) {
+		if (node == nullptr) return;
+		switch (node->kind) {
+		case ::Ast_BlockStmt:
+			for (isize i = 0; i < node->BlockStmt.stmts.count; i++) {
+				collect_direct_assigned_idents(node->BlockStmt.stmts[i], out);
+			}
+			break;
+		case ::Ast_AssignStmt:
+			for (isize i = 0; i < node->AssignStmt.lhs.count; i++) {
+				::Ast *lhs = ::unparen_expr(node->AssignStmt.lhs[i]);
+				if (lhs != nullptr && lhs->kind == ::Ast_Ident && !::is_blank_ident(lhs)) {
+					out->insert(odin_str(lhs->Ident.token.string));
+				}
+			}
+			break;
+		case ::Ast_IfStmt:
+			collect_direct_assigned_idents(node->IfStmt.init, out);
+			collect_direct_assigned_idents(node->IfStmt.body, out);
+			collect_direct_assigned_idents(node->IfStmt.else_stmt, out);
+			break;
+		case ::Ast_WhenStmt:
+			collect_direct_assigned_idents(node->WhenStmt.body, out);
+			collect_direct_assigned_idents(node->WhenStmt.else_stmt, out);
+			break;
+		case ::Ast_SwitchStmt:
+			collect_direct_assigned_idents(node->SwitchStmt.init, out);
+			collect_direct_assigned_idents(node->SwitchStmt.body, out);
+			break;
+		case ::Ast_TypeSwitchStmt:
+			collect_direct_assigned_idents(node->TypeSwitchStmt.body, out);
+			break;
+		case ::Ast_CaseClause:
+			for (isize i = 0; i < node->CaseClause.stmts.count; i++) {
+				collect_direct_assigned_idents(node->CaseClause.stmts[i], out);
+			}
+			break;
+		case ::Ast_ForStmt:
+			collect_direct_assigned_idents(node->ForStmt.init, out);
+			collect_direct_assigned_idents(node->ForStmt.post, out);
+			collect_direct_assigned_idents(node->ForStmt.body, out);
+			break;
+		case ::Ast_RangeStmt:
+			collect_direct_assigned_idents(node->RangeStmt.init, out);
+			collect_direct_assigned_idents(node->RangeStmt.body, out);
+			break;
+		case ::Ast_DeferStmt:
+			collect_direct_assigned_idents(node->DeferStmt.stmt, out);
+			break;
+		default:
+			break;
+		}
+	}
+
+	void invalidate_loop_reassigned_aliases(FuncCtx *ctx, ::Ast *body, ::Ast *post) {
+		std::unordered_set<std::string> assigned;
+		collect_direct_assigned_idents(body, &assigned);
+		collect_direct_assigned_idents(post, &assigned);
+		for (std::unordered_set<std::string>::const_iterator it = assigned.begin(); it != assigned.end(); ++it) {
+			const std::string &name = *it;
+			bool is_tracked_alias = (ctx->ptr_aliases.count(name) > 0);
+			bool is_outer_ptr = false;
+			std::unordered_map<std::string, Type>::const_iterator lit = ctx->local_vars.find(name);
+			if (lit != ctx->local_vars.end() && lit->second.kind == TY_REF) {
+				is_outer_ptr = true;
+			}
+			if (is_tracked_alias || is_outer_ptr) {
+				PtrArgTarget ambiguous;
+				ambiguous.root_var = "<ambiguous>";
+				ambiguous.is_exact = false;
+				ctx->ptr_aliases[name] = std::move(ambiguous);
+			}
+		}
+	}
+
 	std::unordered_map<std::string, PtrArgTarget> merge_ptr_alias_maps(
 		const std::unordered_map<std::string, PtrArgTarget> &saved,
+		const std::unordered_map<std::string, Type> &outer_locals,
 		const std::vector<std::unordered_map<std::string, PtrArgTarget>> &branches
 	) {
 		std::unordered_map<std::string, PtrArgTarget> merged;
 		if (branches.empty()) return saved;
+		std::unordered_set<std::string> keys;
 		for (std::unordered_map<std::string, PtrArgTarget>::const_iterator it = saved.begin(); it != saved.end(); ++it) {
-			const std::string &key = it->first;
+			keys.insert(it->first);
+		}
+		for (size_t b = 0; b < branches.size(); b++) {
+			for (std::unordered_map<std::string, PtrArgTarget>::const_iterator it = branches[b].begin(); it != branches[b].end(); ++it) {
+				if (outer_locals.count(it->first) > 0) {
+					keys.insert(it->first);
+				}
+			}
+		}
+		for (std::unordered_set<std::string>::const_iterator kit = keys.begin(); kit != keys.end(); ++kit) {
+			const std::string &key = *kit;
 			bool all_have = true;
 			bool all_same_root = true;
 			bool all_exact_same = true;
@@ -4425,6 +4533,7 @@ struct Lowerer {
 				std::unordered_map<std::string, PtrArgTarget>::const_iterator bi = branches[b].find(key);
 				if (bi == branches[b].end() || bi->second.root_var.empty()) {
 					all_have = false;
+					all_exact_same = false;
 					break;
 				}
 				if (b == 0) {
@@ -4434,6 +4543,7 @@ struct Lowerer {
 				} else {
 					if (bi->second.root_var != first_root) {
 						all_same_root = false;
+						all_exact_same = false;
 						break;
 					}
 					if (!bi->second.is_exact || bi->second.steps.size() != first_tgt->steps.size()) {
@@ -4450,15 +4560,13 @@ struct Lowerer {
 					}
 				}
 			}
-			if (all_have && all_same_root && first_tgt != nullptr) {
-				if (all_exact_same) {
-					merged[key] = *first_tgt;
-				} else {
-					PtrArgTarget conservative;
-					conservative.root_var = first_root;
-					conservative.is_exact = false;
-					merged[key] = std::move(conservative);
-				}
+			if (all_have && all_same_root && all_exact_same && first_tgt != nullptr) {
+				merged[key] = *first_tgt;
+			} else {
+				PtrArgTarget conservative;
+				conservative.root_var = (all_have && all_same_root && !first_root.empty()) ? first_root : std::string("<ambiguous>");
+				conservative.is_exact = false;
+				merged[key] = std::move(conservative);
 			}
 		}
 		return merged;
@@ -4476,6 +4584,7 @@ struct Lowerer {
 		bool prev_emitted = ctx->emitted_branch_flag;
 
 		std::unordered_map<std::string, PtrArgTarget> saved_aliases = ctx->ptr_aliases;
+		std::unordered_map<std::string, Type> outer_locals = ctx->local_vars;
 
 		ctx->emitted_branch_flag = false;
 		lower_stmt(ctx, is.body, &then_b);
@@ -4493,7 +4602,7 @@ struct Lowerer {
 		std::vector<std::unordered_map<std::string, PtrArgTarget>> branches;
 		branches.push_back(std::move(then_aliases));
 		branches.push_back(std::move(else_aliases));
-		ctx->ptr_aliases = merge_ptr_alias_maps(saved_aliases, branches);
+		ctx->ptr_aliases = merge_ptr_alias_maps(saved_aliases, outer_locals, branches);
 
 		ctx->emitted_branch_flag = prev_emitted || then_emitted || else_emitted;
 		out->push_back(make_branch_stmt(cond, then_b, else_b, pos));
@@ -4569,6 +4678,7 @@ struct Lowerer {
 		ctx->control_stack.push_back(ct);
 		bool prev_emitted = ctx->emitted_branch_flag;
 		std::unordered_map<std::string, PtrArgTarget> saved_aliases = ctx->ptr_aliases;
+		std::unordered_map<std::string, Type> outer_locals = ctx->local_vars;
 		std::vector<std::unordered_map<std::string, PtrArgTarget>> case_alias_maps;
 
 		std::vector<StmtPtr> current_else;
@@ -4637,7 +4747,7 @@ struct Lowerer {
 			current_else = std::move(wrapped);
 		}
 
-		ctx->ptr_aliases = merge_ptr_alias_maps(saved_aliases, case_alias_maps);
+		ctx->ptr_aliases = merge_ptr_alias_maps(saved_aliases, outer_locals, case_alias_maps);
 		ctx->control_stack.pop_back();
 		ctx->emitted_branch_flag = prev_emitted;
 		for (size_t i = 0; i < current_else.size(); i++) {
@@ -4694,6 +4804,7 @@ struct Lowerer {
 		}
 
 		std::unordered_map<std::string, PtrArgTarget> saved_aliases = ctx->ptr_aliases;
+		std::unordered_map<std::string, Type> outer_locals = ctx->local_vars;
 		std::vector<std::unordered_map<std::string, PtrArgTarget>> case_alias_maps;
 
 		std::vector<StmtPtr> current_else;
@@ -4773,7 +4884,7 @@ struct Lowerer {
 			current_else = std::move(wrapped);
 		}
 
-		ctx->ptr_aliases = merge_ptr_alias_maps(saved_aliases, case_alias_maps);
+		ctx->ptr_aliases = merge_ptr_alias_maps(saved_aliases, outer_locals, case_alias_maps);
 		for (size_t i = 0; i < current_else.size(); i++) {
 			out->push_back(current_else[i]);
 		}
@@ -4884,6 +4995,8 @@ struct Lowerer {
 		ctx->control_stack.push_back(ct);
 		bool prev_emitted = ctx->emitted_branch_flag;
 		ctx->emitted_branch_flag = false;
+		std::unordered_map<std::string, Type> outer_locals = ctx->local_vars;
+		invalidate_loop_reassigned_aliases(ctx, fs.body, fs.post);
 		std::unordered_map<std::string, PtrArgTarget> saved_aliases = ctx->ptr_aliases;
 
 		if (ct.has_cont) {
@@ -4932,7 +5045,7 @@ struct Lowerer {
 			std::vector<std::unordered_map<std::string, PtrArgTarget>> loop_branches;
 			loop_branches.push_back(saved_aliases);
 			loop_branches.push_back(ctx->ptr_aliases);
-			ctx->ptr_aliases = merge_ptr_alias_maps(saved_aliases, loop_branches);
+			ctx->ptr_aliases = merge_ptr_alias_maps(saved_aliases, outer_locals, loop_branches);
 		}
 		ctx->control_stack.pop_back();
 		ctx->emitted_branch_flag = prev_emitted;
@@ -5036,6 +5149,8 @@ struct Lowerer {
 			ctx->control_stack.push_back(ct);
 			bool prev_emitted = ctx->emitted_branch_flag;
 			ctx->emitted_branch_flag = false;
+			std::unordered_map<std::string, Type> outer_locals = ctx->local_vars;
+			invalidate_loop_reassigned_aliases(ctx, rs.body, nullptr);
 			std::unordered_map<std::string, PtrArgTarget> saved_aliases = ctx->ptr_aliases;
 
 			if (ct.has_cont) {
@@ -5062,7 +5177,7 @@ struct Lowerer {
 				std::vector<std::unordered_map<std::string, PtrArgTarget>> loop_branches;
 				loop_branches.push_back(saved_aliases);
 				loop_branches.push_back(ctx->ptr_aliases);
-				ctx->ptr_aliases = merge_ptr_alias_maps(saved_aliases, loop_branches);
+				ctx->ptr_aliases = merge_ptr_alias_maps(saved_aliases, outer_locals, loop_branches);
 			}
 			ctx->control_stack.pop_back();
 			ctx->emitted_branch_flag = prev_emitted;
@@ -5144,6 +5259,8 @@ struct Lowerer {
 		ctx->control_stack.push_back(ct);
 		bool prev_emitted = ctx->emitted_branch_flag;
 		ctx->emitted_branch_flag = false;
+		std::unordered_map<std::string, Type> outer_locals = ctx->local_vars;
+		invalidate_loop_reassigned_aliases(ctx, rs.body, nullptr);
 		std::unordered_map<std::string, PtrArgTarget> saved_aliases = ctx->ptr_aliases;
 
 		if (ct.has_cont) {
@@ -5166,7 +5283,7 @@ struct Lowerer {
 			std::vector<std::unordered_map<std::string, PtrArgTarget>> loop_branches;
 			loop_branches.push_back(saved_aliases);
 			loop_branches.push_back(ctx->ptr_aliases);
-			ctx->ptr_aliases = merge_ptr_alias_maps(saved_aliases, loop_branches);
+			ctx->ptr_aliases = merge_ptr_alias_maps(saved_aliases, outer_locals, loop_branches);
 		}
 		ctx->control_stack.pop_back();
 		ctx->emitted_branch_flag = prev_emitted;
