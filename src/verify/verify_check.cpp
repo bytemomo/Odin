@@ -1204,6 +1204,9 @@ gb_internal void verify_walk_proc_body(Ast *node, bool check_ghost, bool check_p
 				if (check_ghost && callee != nullptr && (verify_is_spec_proc(callee) || verify_is_proof_proc(callee) || verify_is_model_proc(callee))) {
 					error(node, "Verification-only declaration '%.*s' cannot be called in non-ghost runtime code", LIT(callee->token.string));
 				}
+				if (check_pure && callee == nullptr) {
+					error(node, "Indirect procedure call cannot be used inside a '#pure' procedure");
+				}
 				if (check_pure && callee != nullptr && !verify_is_pure_callee(callee) && !verify_is_assert_like_callee(callee)) {
 					error(node, "Impure procedure '%.*s' cannot be called inside a '#pure' procedure", LIT(callee->token.string));
 				}

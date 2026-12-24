@@ -409,10 +409,189 @@ struct SmtEncoder {
 	uint32_t quant_depth;
 	bool in_old;
 	bool has_shifted_quant;
+	bool use_field_pruning;
+	std::unordered_set<std::string> referenced_vars;
+	std::unordered_set<std::string> whole_structs;
+	std::unordered_set<std::string> slice_elems_read;
+	std::unordered_map<std::string, std::unordered_set<std::string>> used_struct_fields;
+	std::unordered_set<std::string> analyzed_specs;
 
 	SmtEncoder(const z3::Api &z3api, const Program &p)
 		: api(z3api), prog(p), ctx(nullptr), solver(nullptr), params(nullptr),
-		  has_error(false), quant_depth(0), in_old(false), has_shifted_quant(false) {}
+		  has_error(false), quant_depth(0), in_old(false), has_shifted_quant(false),
+		  use_field_pruning(false) {}
+
+	void mark_whole_type_rec(const Type &t_in, std::unordered_set<std::string> *vis_unions) {
+		const Type &t = unwrap_ref(t_in);
+		switch (t.kind) {
+		case TY_STRUCT: {
+			if (!whole_structs.insert(t.name).second) return;
+			const StructDef *def = prog.find_struct(t.name);
+			if (def) {
+				for (size_t i = 0; i < def->fields.size(); i++) {
+					mark_whole_type_rec(def->fields[i].type, vis_unions);
+				}
+			}
+			break;
+		}
+		case TY_UNION: {
+			if (!vis_unions->insert(t.name).second) return;
+			const UnionDef *def = prog.find_union(t.name);
+			if (def) {
+				for (size_t i = 0; i < def->variants.size(); i++) {
+					mark_whole_type_rec(def->variants[i], vis_unions);
+				}
+			}
+			break;
+		}
+		case TY_SLICE:
+		case TY_DYN_ARRAY:
+		case TY_FIXED_ARRAY:
+			if (t.elem) {
+				slice_elems_read.insert(make_type_key(*t.elem));
+				mark_whole_type_rec(*t.elem, vis_unions);
+			}
+			break;
+		case TY_MAP:
+			if (t.key) mark_whole_type_rec(*t.key, vis_unions);
+			if (t.elem) mark_whole_type_rec(*t.elem, vis_unions);
+			break;
+		default:
+			break;
+		}
+	}
+
+	void mark_whole_type(const Type &t_in) {
+		std::unordered_set<std::string> vis_unions;
+		mark_whole_type_rec(t_in, &vis_unions);
+	}
+
+	void analyze_expr_rec(const ExprPtr &e, int pol, std::unordered_map<const Expr *, int> *vis) {
+		if (!e) return;
+		int bit = (pol > 0) ? 1 : ((pol < 0) ? 2 : 3);
+		int &seen = (*vis)[e.get()];
+		if ((seen & bit) == bit) return;
+		seen |= bit;
+
+		switch (e->kind) {
+		case EX_VAR:
+			referenced_vars.insert(e->name);
+			referenced_vars.insert("old_" + e->name);
+			break;
+		case EX_STRUCT_GET:
+			if (e->args.size() >= 1 && e->args[0]) {
+				const Type &bt = unwrap_ref(e->args[0]->type);
+				if (bt.kind == TY_STRUCT) {
+					used_struct_fields[bt.name].insert(e->field_or_callee);
+				}
+			}
+			break;
+		case EX_SLICE_GET:
+			if (e->args.size() >= 1 && e->args[0]) {
+				const Type &st = unwrap_ref(e->args[0]->type);
+				if (st.elem) {
+					slice_elems_read.insert(make_type_key(*st.elem));
+				}
+			}
+			break;
+		case EX_BINARY:
+			if (e->bop == BOP_EQ && e->args.size() == 2) {
+				if (pol <= 0) {
+					mark_whole_type(e->args[0]->type);
+					mark_whole_type(e->args[1]->type);
+				}
+				analyze_expr_rec(e->args[0], 0, vis);
+				analyze_expr_rec(e->args[1], 0, vis);
+				return;
+			}
+			if (e->bop == BOP_NE && e->args.size() == 2) {
+				if (pol >= 0) {
+					mark_whole_type(e->args[0]->type);
+					mark_whole_type(e->args[1]->type);
+				}
+				analyze_expr_rec(e->args[0], 0, vis);
+				analyze_expr_rec(e->args[1], 0, vis);
+				return;
+			}
+			if (e->bop == BOP_AND || e->bop == BOP_OR) {
+				for (size_t i = 0; i < e->args.size(); i++) analyze_expr_rec(e->args[i], pol, vis);
+				return;
+			}
+			if (e->bop == BOP_IMPLIES && e->args.size() == 2) {
+				analyze_expr_rec(e->args[0], -pol, vis);
+				analyze_expr_rec(e->args[1], pol, vis);
+				return;
+			}
+			break;
+		case EX_UNARY:
+			if (e->uop == UOP_NOT && e->args.size() == 1) {
+				analyze_expr_rec(e->args[0], -pol, vis);
+				return;
+			}
+			break;
+		case EX_ITE:
+			if (e->args.size() == 3) {
+				analyze_expr_rec(e->args[0], 0, vis);
+				analyze_expr_rec(e->args[1], pol, vis);
+				analyze_expr_rec(e->args[2], pol, vis);
+				return;
+			}
+			break;
+		case EX_FORALL:
+		case EX_EXISTS:
+			if (!e->args.empty()) {
+				for (size_t i = 0; i + 1 < e->args.size(); i++) analyze_expr_rec(e->args[i], 0, vis);
+				analyze_expr_rec(e->args.back(), pol, vis);
+				return;
+			}
+			break;
+		case EX_SPEC_CALL: {
+			mark_whole_type(e->type);
+			for (size_t i = 0; i < e->args.size(); i++) {
+				mark_whole_type(e->args[i]->type);
+			}
+			const Func *fn = prog.find_func(e->field_or_callee);
+			if (fn && fn->spec_body && analyzed_specs.insert(fn->name).second) {
+				analyze_expr_rec(fn->spec_body, 0, vis);
+			}
+			break;
+		}
+		case EX_MAP_MK: {
+			const Type &mt = unwrap_ref(e->type);
+			if (mt.kind == TY_MAP && mt.key) mark_whole_type(*mt.key);
+			break;
+		}
+		case EX_MAP_GET:
+		case EX_MAP_HAS:
+		case EX_MAP_SET:
+		case EX_MAP_DEL: {
+			if (!e->args.empty() && e->args[0]) {
+				const Type &mt = unwrap_ref(e->args[0]->type);
+				if (mt.kind == TY_MAP && mt.key) mark_whole_type(*mt.key);
+			}
+			break;
+		}
+		case EX_CAST:
+			mark_whole_type(e->type);
+			if (!e->args.empty()) mark_whole_type(e->args[0]->type);
+			break;
+		default:
+			break;
+		}
+
+		for (size_t i = 0; i < e->args.size(); i++) {
+			analyze_expr_rec(e->args[i], 0, vis);
+		}
+	}
+
+	void analyze_vc(const VC &vc) {
+		use_field_pruning = true;
+		std::unordered_map<const Expr *, int> vis;
+		for (size_t i = 0; i < vc.assumptions.size(); i++) {
+			analyze_expr_rec(vc.assumptions[i], 1, &vis);
+		}
+		analyze_expr_rec(vc.goal, -1, &vis);
+	}
 
 	~SmtEncoder() {
 		if (ctx) {
@@ -535,7 +714,7 @@ struct SmtEncoder {
 		if (depth < 4 && (t.kind == TY_STRUCT || t.kind == TY_UNION || t.kind == TY_SLICE || t.kind == TY_DYN_ARRAY)) {
 			TupleInfo info;
 			if (!get_or_build_tuple(t, &info)) return nullptr;
-			if (!info.is_empty_unit) {
+			if (!info.is_empty_unit && info.field_types.size() <= 16) {
 				std::vector<z3::Ast> fields;
 				fields.reserve(info.field_types.size());
 				for (size_t i = 0; i < info.field_types.size(); i++) {
@@ -629,15 +808,16 @@ struct SmtEncoder {
 				fail("unknown struct type in SMT encoding: " + t.name);
 				return false;
 			}
-			if (def->fields.empty()) {
-				info.is_empty_unit = true;
-				info.sort = api.mk_bv_sort(ctx, 1);
-				encoding_sorts.erase(key);
-				tuple_cache[key] = info;
-				*out = info;
-				return !check_z3_err();
+			bool prune = use_field_pruning && (whole_structs.count(t.name) == 0);
+			const std::unordered_set<std::string> *used_set = nullptr;
+			if (prune) {
+				std::unordered_map<std::string, std::unordered_set<std::string>>::const_iterator uit = used_struct_fields.find(t.name);
+				if (uit != used_struct_fields.end()) used_set = &uit->second;
 			}
 			for (size_t i = 0; i < def->fields.size(); i++) {
+				if (prune && (used_set == nullptr || used_set->count(def->fields[i].name) == 0)) {
+					continue;
+				}
 				z3::Sort fs = encode_sort(def->fields[i].type);
 				if (!fs) {
 					encoding_sorts.erase(key);
@@ -648,6 +828,14 @@ struct SmtEncoder {
 				field_sorts.push_back(fs);
 				info.field_names.push_back(def->fields[i].name);
 				info.field_types.push_back(def->fields[i].type);
+			}
+			if (info.field_names.empty()) {
+				info.is_empty_unit = true;
+				info.sort = api.mk_bv_sort(ctx, 1);
+				encoding_sorts.erase(key);
+				tuple_cache[key] = info;
+				*out = info;
+				return !check_z3_err();
 			}
 		} else if (t.kind == TY_UNION) {
 			const UnionDef *def = prog.find_union(t.name);
@@ -1411,6 +1599,87 @@ struct SmtEncoder {
 		return nullptr;
 	}
 
+	static void collect_math_add_terms(const ExprPtr &e, bool neg, std::vector<std::pair<bool, ExprPtr>> *terms) {
+		if (!e) return;
+		if (e->kind == EX_MATH_INT && e->args.size() == 1) {
+			collect_math_add_terms(e->args[0], neg, terms);
+			return;
+		}
+		if (e->kind == EX_UNARY && e->uop == UOP_NEG && e->args.size() == 1 && unwrap_ref(e->type).kind == TY_MATH_INT) {
+			collect_math_add_terms(e->args[0], !neg, terms);
+			return;
+		}
+		if (e->kind == EX_BINARY && e->args.size() == 2 && unwrap_ref(e->type).kind == TY_MATH_INT) {
+			if (e->bop == BOP_INT_ADD) {
+				collect_math_add_terms(e->args[0], neg, terms);
+				collect_math_add_terms(e->args[1], neg, terms);
+				return;
+			}
+			if (e->bop == BOP_INT_SUB) {
+				collect_math_add_terms(e->args[0], neg, terms);
+				collect_math_add_terms(e->args[1], !neg, terms);
+				return;
+			}
+		}
+		terms->push_back(std::make_pair(neg, e));
+	}
+
+	static bool math_term_same(const ExprPtr &a, const ExprPtr &b) {
+		if (a.get() == b.get()) return true;
+		if (!a || !b || a->kind != b->kind) return false;
+		if (a->kind == EX_VAR) return a->name == b->name && a->type.equals(b->type);
+		if (a->kind == EX_STRUCT_GET && a->args.size() == 1 && b->args.size() == 1) {
+			return a->field_or_callee == b->field_or_callee && math_term_same(a->args[0], b->args[0]);
+		}
+		return false;
+	}
+
+	static ExprPtr rebuild_math_terms(const std::vector<std::pair<bool, ExprPtr>> &terms, const SourcePos &pos) {
+		if (terms.empty()) {
+			ExprPtr z = std::make_shared<Expr>();
+			z->kind = EX_INT_LIT;
+			z->int_str = "0";
+			z->type = Type::make_math_int();
+			z->pos = pos;
+			return z;
+		}
+		ExprPtr acc;
+		for (size_t i = 0; i < terms.size(); i++) {
+			ExprPtr t = terms[i].second;
+			if (unwrap_ref(t->type).kind != TY_MATH_INT) {
+				ExprPtr m = std::make_shared<Expr>();
+				m->kind = EX_MATH_INT;
+				m->type = Type::make_math_int();
+				m->args.push_back(t);
+				m->pos = pos;
+				t = m;
+			}
+			if (!acc) {
+				if (terms[i].first) {
+					ExprPtr n = std::make_shared<Expr>();
+					n->kind = EX_UNARY;
+					n->uop = UOP_NEG;
+					n->type = Type::make_math_int();
+					n->args.push_back(t);
+					n->pos = pos;
+					acc = n;
+				} else {
+					acc = t;
+				}
+			} else {
+				ExprPtr b = std::make_shared<Expr>();
+				b->kind = EX_BINARY;
+				b->bop = terms[i].first ? BOP_INT_SUB : BOP_INT_ADD;
+				b->type = Type::make_math_int();
+				b->args.push_back(acc);
+				b->args.push_back(t);
+				b->pos = pos;
+				acc = b;
+			}
+		}
+		return acc;
+	}
+
 	z3::Ast encode_binary(const ExprPtr &e) {
 		if (e->args.size() != 2) {
 			fail("binary expression requires 2 arguments");
@@ -1424,13 +1693,40 @@ struct SmtEncoder {
 			(e->bop == BOP_INT_LT || e->bop == BOP_INT_LE || e->bop == BOP_INT_GT || e->bop == BOP_INT_GE) ||
 			((e->bop == BOP_EQ || e->bop == BOP_NE) && (at.kind == TY_MATH_INT || bt.kind == TY_MATH_INT));
 		if (is_math_cmp) {
+			ExprPtr lhs_e = e->args[0];
+			ExprPtr rhs_e = e->args[1];
+			std::vector<std::pair<bool, ExprPtr>> lt, rt_terms;
+			collect_math_add_terms(lhs_e, false, &lt);
+			collect_math_add_terms(rhs_e, false, &rt_terms);
+			if (lt.size() > 1 || rt_terms.size() > 1) {
+				bool cancelled = false;
+				std::vector<bool> lused(lt.size(), false);
+				std::vector<bool> rused(rt_terms.size(), false);
+				for (size_t i = 0; i < lt.size(); i++) {
+					for (size_t j = 0; j < rt_terms.size(); j++) {
+						if (!rused[j] && lt[i].first == rt_terms[j].first && math_term_same(lt[i].second, rt_terms[j].second)) {
+							lused[i] = true;
+							rused[j] = true;
+							cancelled = true;
+							break;
+						}
+					}
+				}
+				if (cancelled) {
+					std::vector<std::pair<bool, ExprPtr>> nl, nr;
+					for (size_t i = 0; i < lt.size(); i++) if (!lused[i]) nl.push_back(lt[i]);
+					for (size_t j = 0; j < rt_terms.size(); j++) if (!rused[j]) nr.push_back(rt_terms[j]);
+					lhs_e = rebuild_math_terms(nl, e->pos);
+					rhs_e = rebuild_math_terms(nr, e->pos);
+				}
+			}
 			uint32_t bl = 0, br = 0;
-			if (try_compute_math_int_bv_bits(e->args[0], &bl) &&
-			    try_compute_math_int_bv_bits(e->args[1], &br)) {
+			if (try_compute_math_int_bv_bits(lhs_e, &bl) &&
+			    try_compute_math_int_bv_bits(rhs_e, &br)) {
 				uint32_t w = bl > br ? bl : br;
 				if (w <= 256) {
-					z3::Ast la = encode_math_int_as_sbv(e->args[0], w);
-					z3::Ast rb = encode_math_int_as_sbv(e->args[1], w);
+					z3::Ast la = encode_math_int_as_sbv(lhs_e, w);
+					z3::Ast rb = encode_math_int_as_sbv(rhs_e, w);
 					if (la && rb) {
 						switch (e->bop) {
 						case BOP_INT_LT: return api.mk_bvslt(ctx, la, rb);
@@ -2066,6 +2362,8 @@ struct SmtEncoder {
 			TupleInfo info;
 			if (!get_or_build_tuple(e->type, &info)) return nullptr;
 			if (info.is_empty_unit) return mk_bv_u64(0, 1);
+			const Type &ut = unwrap_ref(e->type);
+			const StructDef *sdef = prog.find_struct(ut.name);
 			std::vector<z3::Ast> vals;
 			vals.reserve(info.field_names.size());
 			for (size_t i = 0; i < info.field_names.size(); i++) {
@@ -2073,6 +2371,13 @@ struct SmtEncoder {
 				if (!e->field_names.empty()) {
 					for (size_t j = 0; j < e->field_names.size() && j < e->args.size(); j++) {
 						if (e->field_names[j] == info.field_names[i]) {
+							fv = encode_expr(e->args[j]);
+							break;
+						}
+					}
+				} else if (sdef) {
+					for (size_t j = 0; j < sdef->fields.size() && j < e->args.size(); j++) {
+						if (sdef->fields[j].name == info.field_names[i]) {
 							fv = encode_expr(e->args[j]);
 							break;
 						}
@@ -2113,21 +2418,35 @@ struct SmtEncoder {
 			TupleInfo info;
 			if (!get_or_build_tuple(e->args[0]->type, &info)) return nullptr;
 			z3::Ast base = encode_expr(e->args[0]);
-			z3::Ast nv = encode_expr(e->args[1]);
-			if (!base || !nv) return nullptr;
+			if (!base) return nullptr;
+			if (info.is_empty_unit) {
+				return base;
+			}
 			int hit = -1;
-			std::vector<z3::Ast> fields;
 			for (size_t i = 0; i < info.field_names.size(); i++) {
 				if (info.field_names[i] == e->field_or_callee) {
 					hit = (int)i;
+					break;
+				}
+			}
+			if (hit < 0) {
+				const Type &ut = unwrap_ref(e->args[0]->type);
+				if (use_field_pruning && whole_structs.count(ut.name) == 0) {
+					return base;
+				}
+				fail("unknown struct field '" + e->field_or_callee + "' in " + type_to_string(e->args[0]->type));
+				return nullptr;
+			}
+			z3::Ast nv = encode_expr(e->args[1]);
+			if (!nv) return nullptr;
+			std::vector<z3::Ast> fields;
+			fields.reserve(info.field_names.size());
+			for (size_t i = 0; i < info.field_names.size(); i++) {
+				if ((int)i == hit) {
 					fields.push_back(nv);
 				} else {
 					fields.push_back(get_tuple_field(base, info, i));
 				}
-			}
-			if (hit < 0) {
-				fail("unknown struct field '" + e->field_or_callee + "' in " + type_to_string(e->args[0]->type));
-				return nullptr;
 			}
 			return mk_tuple_val(info, fields);
 		}
@@ -2183,13 +2502,17 @@ struct SmtEncoder {
 			z3::Ast idx64 = ast_to_bv64(idx, e->args[1]->type);
 			if (!idx64) return nullptr;
 			if (st.kind == TY_FIXED_ARRAY) {
-				return api.mk_select(ctx, s, idx64);
+				z3::Ast sel = api.mk_select(ctx, s, idx64);
+				if (quant_depth == 0 && sel) assert_type_wellformedness(sel, e->type, 0);
+				return sel;
 			}
 			TupleInfo info;
 			if (!get_or_build_tuple(st, &info)) return nullptr;
 			size_t data_idx = (st.kind == TY_DYN_ARRAY) ? 2 : 1;
 			z3::Ast arr = get_tuple_field(s, info, data_idx);
-			return api.mk_select(ctx, arr, idx64);
+			z3::Ast sel = api.mk_select(ctx, arr, idx64);
+			if (quant_depth == 0 && sel) assert_type_wellformedness(sel, e->type, 0);
+			return sel;
 		}
 		case EX_SLICE_SET: {
 			if (e->args.size() != 3) {
@@ -2260,26 +2583,30 @@ struct SmtEncoder {
 						new_data = api.mk_store(ctx, new_data, mk_bv_u64(i, 64), elem);
 					}
 				} else {
-					if (quant_depth > 0) {
-						fail("non-constant slice sub-range inside quantifier not supported in SMT encoding");
-						return nullptr;
-					}
+					const Type &dst_t = unwrap_ref(e->type);
 					z3::Sort arr_s = api.get_sort(ctx, src_data);
 					new_data = api.mk_fresh_const(ctx, "subslice", arr_s);
-					z3::Ast qidx = api.mk_fresh_const(ctx, "si", api.mk_bv_sort(ctx, 64));
-					z3::App qapp = api.to_app(ctx, qidx);
-					z3::Ast zero = mk_bv_u64(0, 64);
-					z3::Ast bounds[2] = {api.mk_bvsge(ctx, qidx, zero), api.mk_bvslt(ctx, qidx, new_len)};
-					z3::Ast body = api.mk_implies(
-						ctx,
-						api.mk_and(ctx, 2, bounds),
-						api.mk_eq(
+					bool need_elem_axiom = !use_field_pruning || !dst_t.elem || (slice_elems_read.count(make_type_key(*dst_t.elem)) > 0);
+					if (need_elem_axiom) {
+						if (quant_depth > 0) {
+							fail("non-constant slice sub-range inside quantifier not supported in SMT encoding");
+							return nullptr;
+						}
+						z3::Ast qidx = api.mk_fresh_const(ctx, "si", api.mk_bv_sort(ctx, 64));
+						z3::App qapp = api.to_app(ctx, qidx);
+						z3::Ast zero = mk_bv_u64(0, 64);
+						z3::Ast bounds[2] = {api.mk_bvsge(ctx, qidx, zero), api.mk_bvslt(ctx, qidx, new_len)};
+						z3::Ast body = api.mk_implies(
 							ctx,
-							api.mk_select(ctx, new_data, qidx),
-							api.mk_select(ctx, src_data, api.mk_bvadd(ctx, lo64, qidx))
-						)
-					);
-					add_assert(api.mk_forall_const(ctx, 0, 1, &qapp, 0, nullptr, body));
+							api.mk_and(ctx, 2, bounds),
+							api.mk_eq(
+								ctx,
+								api.mk_select(ctx, new_data, qidx),
+								api.mk_select(ctx, src_data, api.mk_bvadd(ctx, lo64, qidx))
+							)
+						);
+						add_assert(api.mk_forall_const(ctx, 0, 1, &qapp, 0, nullptr, body));
+					}
 				}
 			}
 
@@ -2875,7 +3202,10 @@ CheckResult smt_check_vc(
 		return res;
 	}
 
+	enc.analyze_vc(vc);
+
 	for (size_t i = 0; i < vc.env.size(); i++) {
+		if (enc.referenced_vars.count(vc.env[i].first) == 0) continue;
 		if (!enc.declare_env_var(vc.env[i].first, vc.env[i].second)) {
 			res.status = CHECK_ERROR;
 			res.message = enc.error_msg;

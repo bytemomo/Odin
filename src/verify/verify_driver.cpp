@@ -8,6 +8,7 @@
 #include "model_check.hpp"
 #include "z3_dyn.hpp"
 
+#include <atomic>
 #include <errno.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -247,60 +248,60 @@ gb_internal int verify_run_checker(Checker *c) {
 		}
 	}
 
-	struct VcChunk {
-		VcJob *jobs;
-		size_t begin;
-		size_t end;
-	};
-
-	auto vc_chunk_worker = [](void *data) -> isize {
-		VcChunk *chunk = (VcChunk *)data;
-		for (size_t k = chunk->begin; k < chunk->end; k++) {
-			VcJob *job = &chunk->jobs[k];
-			*job->out = smt_check_vc(*job->z3api, *job->prog, *job->vc, *job->smt_opts, job->dump_idx);
-		}
-		return 0;
+	struct VcQueue {
+		VcJob *             jobs;
+		size_t              count;
+		std::atomic<size_t> next;
 	};
 
 	isize pool_threads = global_thread_pool.threads.count;
-	size_t max_workers = pool_threads > 8 ? 8 : (pool_threads > 1 ? (size_t)pool_threads : 1);
+	size_t max_workers = pool_threads > 12 ? 12 : (pool_threads > 1 ? (size_t)pool_threads : 1);
 	if (jobs.size() >= 8 && max_workers > 1) {
-		size_t num_chunks = jobs.size() < max_workers ? jobs.size() : max_workers;
-		std::vector<VcChunk> chunks(num_chunks);
-		for (size_t c_idx = 0; c_idx < num_chunks; c_idx++) {
-			chunks[c_idx].jobs = jobs.data();
-			chunks[c_idx].begin = (c_idx * jobs.size()) / num_chunks;
-			chunks[c_idx].end = ((c_idx + 1) * jobs.size()) / num_chunks;
-		}
+		size_t num_workers = jobs.size() < max_workers ? jobs.size() : max_workers;
+		VcQueue queue;
+		queue.jobs = jobs.data();
+		queue.count = jobs.size();
+		queue.next.store(0, std::memory_order_relaxed);
 #if defined(_WIN32)
+		auto win_worker = [](void *data) -> isize {
+			VcQueue *q = (VcQueue *)data;
+			for (;;) {
+				size_t k = q->next.fetch_add(1, std::memory_order_relaxed);
+				if (k >= q->count) break;
+				VcJob *job = &q->jobs[k];
+				*job->out = smt_check_vc(*job->z3api, *job->prog, *job->vc, *job->smt_opts, job->dump_idx);
+			}
+			return 0;
+		};
 		TaskGroup vc_group = {};
-		for (size_t c_idx = 0; c_idx < num_chunks; c_idx++) {
-			thread_pool_add_task(&vc_group, vc_chunk_worker, &chunks[c_idx]);
+		for (size_t c_idx = 0; c_idx < num_workers; c_idx++) {
+			thread_pool_add_task(&vc_group, win_worker, &queue);
 		}
 		thread_pool_wait(&vc_group);
 #else
 		auto pthread_trampoline = [](void *data) -> void * {
-			VcChunk *chunk = (VcChunk *)data;
-			for (size_t k = chunk->begin; k < chunk->end; k++) {
-				VcJob *job = &chunk->jobs[k];
+			VcQueue *q = (VcQueue *)data;
+			for (;;) {
+				size_t k = q->next.fetch_add(1, std::memory_order_relaxed);
+				if (k >= q->count) break;
+				VcJob *job = &q->jobs[k];
 				*job->out = smt_check_vc(*job->z3api, *job->prog, *job->vc, *job->smt_opts, job->dump_idx);
 			}
 			return nullptr;
 		};
 		pthread_attr_t attr;
 		pthread_attr_init(&attr);
-		pthread_attr_setstacksize(&attr, 8U * 1024U * 1024U);
-		std::vector<pthread_t> threads(num_chunks);
-		std::vector<bool> started(num_chunks, false);
-		for (size_t c_idx = 0; c_idx < num_chunks; c_idx++) {
-			if (pthread_create(&threads[c_idx], &attr, pthread_trampoline, &chunks[c_idx]) == 0) {
+		pthread_attr_setstacksize(&attr, 16U * 1024U * 1024U);
+		std::vector<pthread_t> threads(num_workers);
+		std::vector<bool> started(num_workers, false);
+		for (size_t c_idx = 0; c_idx < num_workers; c_idx++) {
+			if (pthread_create(&threads[c_idx], &attr, pthread_trampoline, &queue) == 0) {
 				started[c_idx] = true;
-			} else {
-				vc_chunk_worker(&chunks[c_idx]);
 			}
 		}
 		pthread_attr_destroy(&attr);
-		for (size_t c_idx = 0; c_idx < num_chunks; c_idx++) {
+		pthread_trampoline(&queue);
+		for (size_t c_idx = 0; c_idx < num_workers; c_idx++) {
 			if (started[c_idx]) {
 				pthread_join(threads[c_idx], nullptr);
 			}

@@ -182,34 +182,66 @@ fi
 echo "$p_out" | grep -q "Impure procedure" || fail "impure #pure wrong error: $p_out"
 pass "compile-time #ghost non-interference & #pure enforcement"
 
-# 12. Spread append fail-loud lowering error
-cat > "$TMP_DIR/reject_spread_append.odin" << 'EOF'
+# 12. Spread append, string append, iterator for-in, and by-ref for-& verification (positive + negative)
+cat > "$TMP_DIR/spread_and_ref_pass.odin" << 'EOF'
 #+verify
-package reject_spread_append
-bad_spread :: proc(s: ^[dynamic]u64, xs: []u64) [
+package spread_and_ref_pass
+
+spread_grows :: proc(s: ^[dynamic]u64, xs: []u64) [
 	#mut   s,
 	#grows s,
+	#post  len(s^) == #old(len(s^)) + len(xs),
 ] {
 	_, _ = append(s, ..xs)
 }
-EOF
-if sp_out="$("$ODIN_BIN" verify "$TMP_DIR/reject_spread_append.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
-    fail "spread append unexpectedly succeeded: $sp_out"
-fi
-echo "$sp_out" | grep -q "spread append" || fail "spread append wrong error: $sp_out"
 
-cat > "$TMP_DIR/reject_string_append.odin" << 'EOF'
+str_append_ok :: proc(s: ^[dynamic]u8) [
+	#mut   s,
+	#grows s,
+	#post  len(s^) == #old(len(s^)) + 5,
+] {
+	_, _ = append(s, "hello")
+}
+
+bump_all_by_ref :: proc(xs: []u64) [
+	#mut xs,
+	#pre len(xs) >= 1,
+] {
+	for &x in xs {
+		x = x | 1
+	}
+}
+EOF
+sp_out="$("$ODIN_BIN" verify "$TMP_DIR/spread_and_ref_pass.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)" || fail "spread_and_ref_pass failed: $sp_out"
+echo "$sp_out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "spread_and_ref_pass bad summary: $sp_out"
+
+cat > "$TMP_DIR/spread_and_ref_neg.odin" << 'EOF'
 #+verify
-package reject_string_append
-bad_str :: proc(s: ^[dynamic]u8) [ #mut s ] {
+package spread_and_ref_neg
+
+bad_spread_len :: proc(s: ^[dynamic]u64, xs: []u64) [
+	#mut  s,
+	#post len(s^) == #old(len(s^)) + 1,
+] {
+	_, _ = append(s, ..xs)
+}
+
+bad_str_len :: proc(s: ^[dynamic]u8) [
+	#mut  s,
+	#post len(s^) == #old(len(s^)) + 4,
+] {
 	_, _ = append(s, "hello")
 }
 EOF
-if str_out="$("$ODIN_BIN" verify "$TMP_DIR/reject_string_append.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
-    fail "string append unexpectedly succeeded: $str_out"
-fi
-echo "$str_out" | grep -q "string append" || fail "string append wrong error: $str_out"
-pass "spread & string append fail-loud lowering errors"
+spn_json="$("$ODIN_BIN" verify "$TMP_DIR/spread_and_ref_neg.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache -verify-format=json 2>&1 || true)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+for pname in ["bad_spread_len", "bad_str_len"]:
+    hits = [r for r in d["results"] if r["status"] == "refuted" and pname in r["proc"]]
+    assert hits, (pname, d["results"])
+' "$spn_json" || fail "spread_and_ref_neg validation failed: $spn_json"
+pass "spread append, string append, and for-& verification (positive + negative)"
 
 # 13. #+verify strict enforcement (positive + negative tests)
 cat > "$TMP_DIR/strict_ok.odin" << 'EOF'
@@ -806,5 +838,333 @@ for pname in ["bad_defer_order", "bad_bswap", "bad_distinct_switch"]:
     assert hits, (pname, d["results"])
 ' "$p4n_json" || fail "phase4_neg validation failed: $p4n_json"
 pass "phase4_neg (defer LIFO bug, byte_swap bug, distinct union tag bug)"
+
+cat > "$TMP_DIR/phase4b_pass.odin" << 'EOF'
+#+verify
+package phase4b_pass
+
+import "base:intrinsics"
+import "core:fmt"
+import "core:slice"
+
+switch_fallthrough_ok :: proc(x: int) -> (r: int) [
+	#post x == 1 => r == 30,
+	#post x == 2 => r == 20,
+] {
+	acc := 0
+	switch x {
+	case 1:
+		acc = 10
+		fallthrough
+	case 2:
+		acc += 20
+	}
+	return acc
+}
+
+Bit_Item :: enum u8 { A = 0, B = 1, C = 2 }
+
+reverse_bitset_ok :: proc(s: bit_set[Bit_Item]) -> (prev: int) [
+	#post prev >= 0,
+] {
+	prev = 10
+	#reverse for item in s [
+		#inv prev >= 0,
+	] {
+		assert(int(item) >= 0)
+		prev = int(item)
+	}
+	return prev
+}
+
+branch_shadow_preserve :: proc(c: bool) -> (r: int) [
+	#post r == 42,
+] {
+	x: int = 42
+	if c {
+		x: bool = true
+		_ = x
+	}
+	return x
+}
+
+keyed_array_ok :: proc() -> (a, b: int) [
+	#post a == 0 && b == 99,
+] {
+	arr := [4]int{2 = 99}
+	return arr[0], arr[2]
+}
+
+long_string_len_ok :: proc() -> (n: int) [
+	#post n == 80,
+] {
+	s :: "01234567890123456789012345678901234567890123456789012345678901234567890123456789"
+	return len(s)
+}
+
+Big_State :: struct {
+	f0, f1, f2, f3, f4, f5, f6, f7, f8, f9: u64,
+	g0, g1, g2, g3, g4, g5, g6, g7, g8, g9: u64,
+	h0, h1, h2, h3, h4, h5, h6, h7, h8, h9: []u64,
+	count: int,
+}
+
+big_state_read :: proc(s: ^Big_State) -> (r: int) [
+	#pre s != nil,
+	#pre s.count >= 0 && s.count < 100,
+	#post r == s.count + 1,
+] {
+	return s.count + 1
+}
+
+big_state_caller :: proc(s: ^Big_State) -> (r: int) [
+	#pre s != nil,
+	#pre s.count >= 0 && s.count < 100,
+	#post r == s.count + 1,
+] {
+	return big_state_read(s)
+}
+
+named_default_helper :: proc(a: int = 10, b: int = 20, c: int = 30) -> (r: int) [
+	#pre a >= 0 && a <= 100 && b >= 0 && b <= 100 && c >= 0 && c <= 100,
+	#post r == a + b * 2 + c * 3,
+] {
+	return a + b * 2 + c * 3
+}
+
+named_default_ok :: proc() -> (r: int) [
+	#post r == 10 + 20 * 2 + 5 * 3,
+] {
+	return named_default_helper(c = 5)
+}
+
+defer_nested_block_ok :: proc(x: int) -> (r: int) [
+	#pre x >= 0 && x < 100,
+	#post r == x,
+] {
+	tmp := 0
+	defer {
+		if x > 0 {
+			inner := x
+			tmp = inner
+		}
+	}
+	return x
+}
+
+step_cond :: proc(i: int) -> (ok: bool) [
+	#pure,
+	#post ok == (i < 5),
+] {
+	return i < 5
+}
+
+loop_call_cond_ok :: proc() -> (r: int) [
+	#post 0 <= r && r <= 5,
+] {
+	i := 0
+	for step_cond(i) [ #inv 0 <= i && i <= 5 ] {
+		i += 1
+	}
+	return i
+}
+
+Counter_Iter :: struct { cur, limit: int }
+
+counter_next :: proc(it: ^Counter_Iter) -> (val: int, ok: bool) [
+	#mut it,
+	#pre it != nil,
+	#pre 0 <= it.cur && it.cur <= it.limit && it.limit <= 100,
+	#post 0 <= it.cur && it.cur <= it.limit && it.limit == #old(it.limit),
+	#post !ok || (0 <= val && val < it.limit),
+] {
+	if it.cur >= it.limit do return 0, false
+	val = it.cur
+	it.cur += 1
+	return val, true
+}
+
+iter_for_in_ok :: proc() -> (last: int) [
+	#post 0 <= last && last <= 10,
+] {
+	it := Counter_Iter{cur = 0, limit = 10}
+	last = 0
+	for v in counter_next(&it) [
+		#inv 0 <= it.cur && it.cur <= it.limit && it.limit == 10,
+		#inv 0 <= last && last <= 10,
+	] {
+		if v >= 0 && v <= 10 do last = v
+	}
+	return last
+}
+
+ptr_return_nil_post_ok :: proc(xs: []Counter_Iter, want: int) -> (found: ^Counter_Iter) [
+	#post found == nil || found.limit == want,
+] {
+	for &x in xs {
+		if x.limit == want do return &x
+	}
+	return nil
+}
+
+ptr_return_nil_caller_ok :: proc(xs: []Counter_Iter, want: int) -> (r: int) [
+	#pre want >= 0 && want <= 100,
+	#post r == 0 || r == want,
+] {
+	p := ptr_return_nil_post_ok(xs, want)
+	if p == nil do return 0
+	return p.limit
+}
+
+overflow_intrinsics_ok :: proc(a, b: u32, x, y: u8) -> (ok: bool) [
+	#post ok == true,
+] {
+	s, add_ov := intrinsics.overflow_add(a, b)
+	if !add_ov do assert(u64(s) == u64(a) + u64(b))
+	d, sub_ov := intrinsics.overflow_sub(a, b)
+	if !sub_ov do assert(a >= b && u64(d) + u64(b) == u64(a))
+	p, mul_ov := intrinsics.overflow_mul(x, y)
+	if !mul_ov do assert(u16(p) == u16(x) * u16(y))
+	return true
+}
+
+stdlib_models_ok :: proc(xs: []u32) -> (n: int) [
+	#post n == 0 || n == len(xs),
+] {
+	cloned, err := slice.clone(xs, context.allocator)
+	if err != nil do return 0
+	defer delete(cloned)
+	m: map[u32]u32
+	defer delete(m)
+	if map_insert(&m, u32(7), u32(42)) != nil {
+		assert(m[7] == 42)
+	}
+	msg := fmt.tprintf("items=%d", len(cloned))
+	assert(len(msg) > 0)
+	return len(cloned)
+}
+
+main :: proc() {
+	if switch_fallthrough_ok(1) != 30 || switch_fallthrough_ok(2) != 20 do panic("ft")
+	if reverse_bitset_ok({.A, .C}) < 0 do panic("rev")
+	if branch_shadow_preserve(true) != 42 do panic("shadow")
+	a, b := keyed_array_ok()
+	if a != 0 || b != 99 do panic("keyed")
+	if long_string_len_ok() != 80 do panic("str")
+	if named_default_ok() != 65 do panic("named")
+	if defer_nested_block_ok(7) != 7 do panic("defer")
+	lc := loop_call_cond_ok()
+	if lc < 0 || lc > 5 do panic("loop_cond")
+	it_r := iter_for_in_ok()
+	if it_r < 0 || it_r > 10 do panic("iter")
+	if !overflow_intrinsics_ok(max(u32), 1, 200, 2) do panic("ovf")
+	arr := [2]u32{1, 2}
+	sm := stdlib_models_ok(arr[:])
+	if sm != 0 && sm != 2 do panic("stdlib")
+}
+EOF
+p4b_out="$("$ODIN_BIN" verify "$TMP_DIR/phase4b_pass.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)" || fail "phase4b_pass verify failed: $p4b_out"
+echo "$p4b_out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "phase4b_pass bad summary: $p4b_out"
+"$ODIN_BIN" build "$TMP_DIR/phase4b_pass.odin" -file -verify -verify-z3="$Z3_LIB" -verify-no-cache -out:"$TMP_DIR/phase4b_pass_bin" >/dev/null
+"$TMP_DIR/phase4b_pass_bin"
+pass "phase4b_pass verify + erasure build & run"
+
+cat > "$TMP_DIR/phase4b_neg.odin" << 'EOF'
+#+verify
+package phase4b_neg
+
+import "base:intrinsics"
+
+bad_fallthrough_div0 :: proc(x: int) -> int {
+	d := 1
+	switch x {
+	case 1:
+		d = 0
+		fallthrough
+	case 2:
+		return 10 / d
+	}
+	return 0
+}
+
+Bit_Item2 :: enum u8 { A = 0, B = 1, C = 2 }
+
+bad_reverse_bitset :: proc(s: bit_set[Bit_Item2]) -> (last: int) [
+	#pre .A in s && .C in s,
+	#post last == 2,
+] {
+	last = -1
+	#reverse for item in s {
+		last = int(item)
+	}
+	return last
+}
+
+NonNeg :: int[it >= 0]
+
+bad_defer_refinement :: proc(p: ^NonNeg) [ #mut p ] {
+	defer p^ = -1
+	p^ = 5
+}
+
+Pair :: struct { a, b: u64 }
+
+bad_pruned_struct_eq :: proc(p: Pair) -> (r: bool) [
+	#post r == true,
+] {
+	q := p
+	q.b = p.b ~ 1
+	return p == q
+}
+
+named_pre_callee :: proc(a: int = 1, b: int = 1) -> int [
+	#pre b != 0,
+] {
+	return a / b
+}
+
+bad_named_arg_order :: proc() -> int {
+	return named_pre_callee(b = 0, a = 5)
+}
+
+non_nil_ptr_callee :: proc(p: ^Pair) -> u64 [
+	#pre p != nil,
+] {
+	return p.a
+}
+
+bad_pass_nil_ptr :: proc() -> u64 {
+	return non_nil_ptr_callee(nil)
+}
+
+bad_overflow_add_claim :: proc(a, b: u32) -> (r: u32) [
+	#post u64(r) == u64(a) + u64(b),
+] {
+	s, _ := intrinsics.overflow_add(a, b)
+	return s
+}
+EOF
+p4bn_json="$("$ODIN_BIN" verify "$TMP_DIR/phase4b_neg.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache -verify-format:json 2>&1 || true)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+for pname in ["bad_fallthrough_div0", "bad_reverse_bitset", "bad_defer_refinement", "bad_pruned_struct_eq", "bad_named_arg_order", "bad_pass_nil_ptr", "bad_overflow_add_claim"]:
+    hits = [r for r in d["results"] if r["status"] == "refuted" and pname in r["proc"]]
+    assert hits, (pname, d["results"])
+' "$p4bn_json" || fail "phase4b_neg validation failed: $p4bn_json"
+pass "phase4b_neg (fallthrough div0, #reverse range, defer refinement, pruned struct eq, named arg order, nil ptr, overflow_add)"
+
+cat > "$TMP_DIR/phase4b_pure_icall_neg.odin" << 'EOF'
+#+verify
+package phase4b_pure_icall_neg
+
+bad_pure_icall :: proc(f: proc(int) -> int, x: int) -> int [ #pure ] {
+	return f(x)
+}
+EOF
+if "$ODIN_BIN" verify "$TMP_DIR/phase4b_pure_icall_neg.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache >/dev/null 2>&1; then
+	fail "expected indirect call inside #pure to be rejected"
+fi
+pass "phase4b_pure_icall_neg (indirect call rejected inside #pure)"
 
 echo "ALL VERIFY TESTS PASSED!"
