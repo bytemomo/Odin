@@ -1294,6 +1294,19 @@ context_assign_and_local_struct_ok :: proc(a: runtime.Allocator) -> (r: int) [
 	return p.x + p.y
 }
 
+map_addr_index_ok :: proc(m: ^map[u64]u32, k: u64) -> (r: u32) [
+	#mut m,
+	#pre k in m^ && m^[k] < max(u32),
+	#post m^[k] == #old(m^[k]) + 1 && r == m^[k],
+] {
+	if p, ok := &m^[k]; ok {
+		assert(p != nil)
+		p^ += 1
+		return p^
+	}
+	unreachable()
+}
+
 main :: proc() {
 	_ = imported_proc_val_ok(0x01020304)
 	buf := [8]u8{}
@@ -1377,15 +1390,23 @@ bad_rec_struct_val :: proc(n: Node) -> (r: int) [
 	m.val = 5
 	return m.val
 }
+
+bad_map_addr_ovf :: proc(m: ^map[u64]u32, k: u64) [
+	#mut m,
+] {
+	if p, ok := &m^[k]; ok {
+		p^ += 1
+	}
+}
 EOF
 p4cn_json="$("$ODIN_BIN" verify "$TMP_DIR/phase4c_neg.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache -verify-format:json 2>&1 || true)"
 python3 -c '
 import json, sys
 d = json.loads(sys.argv[1])
-for pname in ["bad_raw_cast_oob", "bad_raw_write_stale", "bad_rawptr_nil_claim", "bad_variadic_pre", "bad_json_tag_claim", "bad_rec_struct_val"]:
+for pname in ["bad_raw_cast_oob", "bad_raw_write_stale", "bad_rawptr_nil_claim", "bad_variadic_pre", "bad_json_tag_claim", "bad_rec_struct_val", "bad_map_addr_ovf"]:
     hits = [r for r in d["results"] if r["status"] == "refuted" and pname in r["proc"]]
     assert hits, (pname, d["results"])
 ' "$p4cn_json" || fail "phase4c_neg validation failed: $p4cn_json"
-pass "phase4c_neg (raw_data OOB, raw write stale, rawptr nil, variadic pre, recursive json tag, recursive struct)"
+pass "phase4c_neg (raw_data OOB, raw write stale, rawptr nil, variadic pre, recursive json tag, recursive struct, map addr ovf)"
 
 echo "ALL VERIFY TESTS PASSED!"

@@ -412,6 +412,7 @@ struct SmtEncoder {
 	std::vector<std::unordered_map<std::string, z3::Ast>> scopes;
 	std::vector<std::string> inline_stack;
 	uint32_t quant_depth;
+	int bv_sort_kind;
 	bool in_old;
 	bool has_shifted_quant;
 	bool use_field_pruning;
@@ -423,7 +424,7 @@ struct SmtEncoder {
 
 	SmtEncoder(const z3::Api &z3api, const Program &p)
 		: api(z3api), prog(p), ctx(nullptr), solver(nullptr), params(nullptr),
-		  has_error(false), quant_depth(0), in_old(false), has_shifted_quant(false),
+		  has_error(false), quant_depth(0), bv_sort_kind(-1), in_old(false), has_shifted_quant(false),
 		  use_field_pruning(false) {}
 
 	void mark_whole_type_rec(const Type &t_in, std::unordered_set<std::string> *vis_unions) {
@@ -641,7 +642,27 @@ struct SmtEncoder {
 			return false;
 		}
 		api.set_error_handler(ctx, smt_error_handler);
+		z3::Sort bv1_s = api.mk_bv_sort(ctx, 1);
+		bv_sort_kind = bv1_s ? api.get_sort_kind(ctx, bv1_s) : -1;
 		return !check_z3_err();
+	}
+
+	uint32_t bv_sort_width(z3::Ast a) {
+		if (!a) {
+			fail("null AST where bitvector expected");
+			return 0;
+		}
+		z3::Sort s = api.get_sort(ctx, a);
+		if (!s || (bv_sort_kind >= 0 && api.get_sort_kind(ctx, s) != bv_sort_kind)) {
+			fail("non-bitvector Z3 sort where bitvector expected");
+			return 0;
+		}
+		uint32_t w = api.get_bv_sort_size(ctx, s);
+		if (w == 0 || check_z3_err()) {
+			fail("invalid bitvector width in Z3 sort");
+			return 0;
+		}
+		return w;
 	}
 
 	bool type_reaches_key(const Type &cur_in, const std::string &target_key, std::unordered_set<std::string> *vis) {
@@ -736,6 +757,9 @@ struct SmtEncoder {
 	}
 
 	z3::Ast mk_tuple_val(const TupleInfo &info, const std::vector<z3::Ast> &fields) {
+		for (size_t i = 0; i < fields.size(); i++) {
+			if (!fields[i]) return nullptr;
+		}
 		z3::FuncDecl ctor = info.is_recursive ? get_or_build_rec_ctor(info.key) : info.ctor;
 		if (!ctor) return nullptr;
 		z3::Ast ast = api.mk_app(ctx, ctor, (unsigned)fields.size(), fields.data());
@@ -1273,7 +1297,10 @@ struct SmtEncoder {
 	}
 
 	z3::Ast coerce_bv_width(z3::Ast a, uint32_t src_w, uint32_t dst_w, bool src_signed) {
-		if (!a) return nullptr;
+		if (!a || src_w == 0 || dst_w == 0) {
+			fail("invalid bitvector operand/width in coerce_bv_width");
+			return nullptr;
+		}
 		if (src_w == dst_w) return a;
 		if (dst_w < src_w) {
 			return api.mk_extract(ctx, dst_w - 1, 0, a);
@@ -1291,7 +1318,8 @@ struct SmtEncoder {
 			return api.mk_int2bv(ctx, 64, a);
 		}
 		if (is_bv_like_kind(src_t.kind)) {
-			uint32_t w = api.get_bv_sort_size(ctx, api.get_sort(ctx, a));
+			uint32_t w = bv_sort_width(a);
+			if (w == 0) return nullptr;
 			return coerce_bv_width(a, w, 64, bv_like_signed(prog, src_t));
 		}
 		if (src_t.kind == TY_BOOL) {
@@ -1366,7 +1394,7 @@ struct SmtEncoder {
 			const UnionDef *def = prog.find_union(t.name);
 			if (def && !def->variants.empty()) {
 				z3::Ast tag_ast = get_tuple_field(ast, info, 0);
-				add_assert(api.mk_bvult(ctx, tag_ast, mk_bv_u64((uint64_t)def->variants.size(), 32)));
+				if (tag_ast) add_assert(api.mk_bvult(ctx, tag_ast, mk_bv_u64((uint64_t)def->variants.size(), 32)));
 			}
 		} else if (t.kind == TY_UNIT) {
 			add_assert(api.mk_eq(ctx, ast, mk_bv_u64(0, 1)));
@@ -1502,7 +1530,8 @@ struct SmtEncoder {
 				return api.mk_ite(ctx, a, api.mk_int64(ctx, 1, int_s), api.mk_int64(ctx, 0, int_s));
 			}
 		} else if (is_bv_like_kind(src.kind)) {
-			uint32_t sw = api.get_bv_sort_size(ctx, api.get_sort(ctx, a));
+			uint32_t sw = bv_sort_width(a);
+			if (sw == 0) return nullptr;
 			bool ssigned = bv_like_signed(prog, src);
 			if (is_bv_like_kind(dst.kind)) {
 				uint32_t dw = bv_like_width(prog, dst);
@@ -1650,7 +1679,8 @@ struct SmtEncoder {
 	}
 
 	z3::Ast encode_shift(BinaryOp op, z3::Ast a, const Type &at, z3::Ast b, const Type &bt) {
-		uint32_t aw = api.get_bv_sort_size(ctx, api.get_sort(ctx, a));
+		uint32_t aw = bv_sort_width(a);
+		if (aw == 0) return nullptr;
 		z3::Ast sh = b;
 		if (bt.kind == TY_MATH_INT) {
 			uint32_t bw = aw > 64 ? aw : 64;
@@ -1661,9 +1691,11 @@ struct SmtEncoder {
 			};
 			z3::Ast too_big = api.mk_or(ctx, 2, range_p);
 			z3::Ast safe = coerce_bv_width(b_bv, bw, aw, false);
+			if (!safe) return nullptr;
 			sh = api.mk_ite(ctx, too_big, mk_bv_u64(aw, aw), safe);
 		} else {
-			uint32_t bw = api.get_bv_sort_size(ctx, api.get_sort(ctx, b));
+			uint32_t bw = bv_sort_width(b);
+			if (bw == 0) return nullptr;
 			if (bw < aw) {
 				sh = api.mk_zero_ext(ctx, aw - bw, b);
 			} else if (bw > aw) {
@@ -1676,6 +1708,7 @@ struct SmtEncoder {
 				sh = api.mk_ite(ctx, too_big, mk_bv_u64(aw, aw), trunc);
 			}
 		}
+		if (!sh) return nullptr;
 		if (op == BOP_SHL) return api.mk_bvshl(ctx, a, sh);
 		if (op == BOP_LSHR) return api.mk_bvlshr(ctx, a, sh);
 		return api.mk_bvashr(ctx, a, sh);
@@ -1950,12 +1983,14 @@ struct SmtEncoder {
 				return mk_float_uf_app(fname, {fs, fs}, api.mk_bool_sort(ctx), {a, b});
 			}
 			if (is_bv_like_kind(at.kind) && is_bv_like_kind(bt.kind)) {
-				uint32_t aw = api.get_bv_sort_size(ctx, api.get_sort(ctx, a));
-				uint32_t bw = api.get_bv_sort_size(ctx, api.get_sort(ctx, b));
+				uint32_t aw = bv_sort_width(a);
+				uint32_t bw = bv_sort_width(b);
+				if (aw == 0 || bw == 0) return nullptr;
 				if (aw != bw) {
 					uint32_t mw = aw > bw ? aw : bw;
 					a = coerce_bv_width(a, aw, mw, bv_like_signed(prog, at));
 					b = coerce_bv_width(b, bw, mw, bv_like_signed(prog, bt));
+					if (!a || !b) return nullptr;
 				}
 			} else if (at.kind == TY_MATH_INT && is_bv_like_kind(bt.kind)) {
 				b = api.mk_bv2int(ctx, b, bv_like_signed(prog, bt));
@@ -1969,8 +2004,10 @@ struct SmtEncoder {
 		case BOP_LSHR:
 		case BOP_ASHR: {
 			z3::Ast res = encode_shift(e->bop, a, at, b, bt);
+			if (!res) return nullptr;
 			if (is_bv_like_kind(rt.kind)) {
-				uint32_t rw = api.get_bv_sort_size(ctx, api.get_sort(ctx, res));
+				uint32_t rw = bv_sort_width(res);
+				if (rw == 0) return nullptr;
 				return coerce_bv_width(res, rw, bv_like_width(prog, rt), false);
 			}
 			return res;
@@ -2077,14 +2114,16 @@ struct SmtEncoder {
 					return nullptr;
 				}
 			}
-			uint32_t aw = api.get_bv_sort_size(ctx, api.get_sort(ctx, a));
-			uint32_t bw = api.get_bv_sort_size(ctx, api.get_sort(ctx, b));
+			uint32_t aw = bv_sort_width(a);
+			uint32_t bw = bv_sort_width(b);
+			if (aw == 0 || bw == 0) return nullptr;
 			uint32_t mw = aw > bw ? aw : bw;
 			bool signed_ext = (e->bop == BOP_SDIV || e->bop == BOP_SREM ||
 			                   e->bop == BOP_SLT || e->bop == BOP_SLE ||
 			                   e->bop == BOP_SGT || e->bop == BOP_SGE);
 			a = coerce_bv_width(a, aw, mw, bv_like_signed(prog, at));
 			b = coerce_bv_width(b, bw, mw, bv_like_signed(prog, bt));
+			if (!a || !b) return nullptr;
 			z3::Ast res = nullptr;
 			uint32_t pow2_k = 0;
 			bool rhs_is_pow2 = false;
@@ -2173,10 +2212,14 @@ struct SmtEncoder {
 			return api.mk_true(ctx);
 		}
 		if (!is_bv_like_kind(at.kind)) {
-			fail("EX_NO_OVERFLOW requires bitvector operand");
+			fail("EX_NO_OVERFLOW requires bitvector operand: " + expr_to_string(e));
 			return nullptr;
 		}
-		uint32_t aw = api.get_bv_sort_size(ctx, api.get_sort(ctx, a));
+		uint32_t aw = bv_sort_width(a);
+		if (aw == 0) {
+			error_msg += " in EX_NO_OVERFLOW lhs: " + expr_to_string(e);
+			return nullptr;
+		}
 
 		if (e->ovf_op == OVF_NEG) {
 			if (e->is_signed_op) {
@@ -2191,10 +2234,15 @@ struct SmtEncoder {
 		}
 		z3::Ast b = encode_expr(e->args[1]);
 		if (!b) return nullptr;
-		uint32_t bw = api.get_bv_sort_size(ctx, api.get_sort(ctx, b));
+		uint32_t bw = bv_sort_width(b);
+		if (bw == 0) {
+			error_msg += " in EX_NO_OVERFLOW rhs: " + expr_to_string(e);
+			return nullptr;
+		}
 		uint32_t mw = aw > bw ? aw : bw;
 		a = coerce_bv_width(a, aw, mw, e->is_signed_op);
 		b = coerce_bv_width(b, bw, mw, e->is_signed_op);
+		if (!a || !b) return nullptr;
 
 		switch (e->ovf_op) {
 		case OVF_ADD:
@@ -2867,6 +2915,7 @@ struct SmtEncoder {
 			if (!m || !k) return nullptr;
 			z3::Ast kc = encode_cast(k, e->args[1]->type, *mt.key);
 			z3::Ast pres = get_tuple_field(m, info, 1);
+			if (!kc || !pres) return nullptr;
 			return api.mk_select(ctx, pres, kc);
 		}
 		case EX_MAP_GET: {
@@ -2883,6 +2932,7 @@ struct SmtEncoder {
 			z3::Ast kc = encode_cast(k, e->args[1]->type, *mt.key);
 			z3::Ast pres = get_tuple_field(m, info, 1);
 			z3::Ast vals = get_tuple_field(m, info, 2);
+			if (!kc || !pres || !vals) return nullptr;
 			z3::Ast has_k = api.mk_select(ctx, pres, kc);
 			z3::Ast got_v = api.mk_select(ctx, vals, kc);
 			z3::Ast def_v = mk_default_val(*mt.elem);
@@ -2906,6 +2956,7 @@ struct SmtEncoder {
 			z3::Ast old_len = get_tuple_field(m, info, 0);
 			z3::Ast old_pres = get_tuple_field(m, info, 1);
 			z3::Ast old_vals = get_tuple_field(m, info, 2);
+			if (!kc || !vc || !old_len || !old_pres || !old_vals) return nullptr;
 			z3::Ast had_k = api.mk_select(ctx, old_pres, kc);
 			z3::Ast max_i64 = mk_bv_u64((uint64_t)INT64_MAX, 64);
 			z3::Ast inc_len = api.mk_ite(ctx, api.mk_bvslt(ctx, old_len, max_i64), api.mk_bvadd(ctx, old_len, mk_bv_u64(1, 64)), old_len);
@@ -2930,6 +2981,7 @@ struct SmtEncoder {
 			z3::Ast old_len = get_tuple_field(m, info, 0);
 			z3::Ast old_pres = get_tuple_field(m, info, 1);
 			z3::Ast old_vals = get_tuple_field(m, info, 2);
+			if (!kc || !old_len || !old_pres || !old_vals) return nullptr;
 			z3::Ast had_k = api.mk_select(ctx, old_pres, kc);
 			z3::Ast zero64 = mk_bv_u64(0, 64);
 			z3::Ast dec_len = api.mk_ite(ctx, api.mk_bvsgt(ctx, old_len, zero64), api.mk_bvsub(ctx, old_len, mk_bv_u64(1, 64)), zero64);
@@ -3333,31 +3385,38 @@ static void classify_sort_rec(const z3::Api &api, z3::Context ctx, z3::Sort s, A
 	prof->has_non_bv = true;
 }
 
-static void classify_ast_rec(const z3::Api &api, z3::Context ctx, z3::Ast node, AstTheoryProfile *prof) {
-	if (!node || !prof->visited.insert(node).second) return;
-	int ak = api.get_ast_kind(ctx, node);
-	if (ak == 3) {
-		prof->has_quant = true;
-		return;
-	}
-	z3::Sort s = api.get_sort(ctx, node);
-	if (s) {
-		classify_sort_rec(api, ctx, s, prof, 0);
-	}
-	if (ak == prof->app_ak) {
-		z3::App app = api.to_app(ctx, node);
-		unsigned n = api.get_app_num_args(ctx, app);
-		if (n > 0) {
-			z3::FuncDecl d = api.get_app_decl(ctx, app);
-			if (api.get_decl_kind(ctx, d) == prof->uninterp_dk) {
-				prof->has_uf = true;
-			}
-			for (unsigned i = 0; i < n; i++) {
-				classify_ast_rec(api, ctx, api.get_app_arg(ctx, app, i), prof);
-			}
+static void classify_ast_rec(const z3::Api &api, z3::Context ctx, z3::Ast root, AstTheoryProfile *prof) {
+	if (!root) return;
+	std::vector<z3::Ast> stack;
+	stack.push_back(root);
+	while (!stack.empty()) {
+		z3::Ast node = stack.back();
+		stack.pop_back();
+		if (!node || !prof->visited.insert(node).second) continue;
+		int ak = api.get_ast_kind(ctx, node);
+		if (ak == 3) {
+			prof->has_quant = true;
+			continue;
 		}
-	} else if (ak != 0) {
-		prof->has_non_bv = true;
+		z3::Sort s = api.get_sort(ctx, node);
+		if (s) {
+			classify_sort_rec(api, ctx, s, prof, 0);
+		}
+		if (ak == prof->app_ak) {
+			z3::App app = api.to_app(ctx, node);
+			unsigned n = api.get_app_num_args(ctx, app);
+			if (n > 0) {
+				z3::FuncDecl d = api.get_app_decl(ctx, app);
+				if (api.get_decl_kind(ctx, d) == prof->uninterp_dk) {
+					prof->has_uf = true;
+				}
+				for (unsigned i = 0; i < n; i++) {
+					stack.push_back(api.get_app_arg(ctx, app, i));
+				}
+			}
+		} else if (ak != 0) {
+			prof->has_non_bv = true;
+		}
 	}
 }
 

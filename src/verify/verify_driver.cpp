@@ -291,16 +291,20 @@ gb_internal int verify_run_checker(Checker *c) {
 		};
 		pthread_attr_t attr;
 		pthread_attr_init(&attr);
-		pthread_attr_setstacksize(&attr, 16U * 1024U * 1024U);
+		pthread_attr_setstacksize(&attr, 32U * 1024U * 1024U);
 		std::vector<pthread_t> threads(num_workers);
 		std::vector<bool> started(num_workers, false);
+		size_t any_started = 0;
 		for (size_t c_idx = 0; c_idx < num_workers; c_idx++) {
 			if (pthread_create(&threads[c_idx], &attr, pthread_trampoline, &queue) == 0) {
 				started[c_idx] = true;
+				any_started++;
 			}
 		}
 		pthread_attr_destroy(&attr);
-		pthread_trampoline(&queue);
+		if (any_started == 0) {
+			pthread_trampoline(&queue);
+		}
 		for (size_t c_idx = 0; c_idx < num_workers; c_idx++) {
 			if (started[c_idx]) {
 				pthread_join(threads[c_idx], nullptr);

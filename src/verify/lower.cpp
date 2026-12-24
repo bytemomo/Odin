@@ -663,6 +663,7 @@ struct PtrPathStep {
 	enum Kind {
 		STEP_FIELD = 0,
 		STEP_INDEX,
+		STEP_MAP_KEY,
 	};
 	Kind        kind;
 	std::string field_name;
@@ -2251,6 +2252,9 @@ struct Lowerer {
 			} else if (st.kind == PtrPathStep::STEP_INDEX && st.index_expr) {
 				if (!bt.elem) return nullptr;
 				cur = make_slice_get(cur, st.index_expr, *bt.elem, pos);
+			} else if (st.kind == PtrPathStep::STEP_MAP_KEY && st.index_expr) {
+				if (!bt.elem) return nullptr;
+				cur = make_map_get(cur, st.index_expr, *bt.elem, pos);
 			} else {
 				return nullptr;
 			}
@@ -2846,8 +2850,27 @@ struct Lowerer {
 				if (vbt != nullptr && vbt->kind == ::Type_Pointer) {
 					::Ast *uval = ::unparen_expr(val_ast);
 					if (uval != nullptr && uval->kind == ::Ast_UnaryExpr && uval->UnaryExpr.op.kind == ::Token_And) {
+						::Ast *addr_inner = ::unparen_expr(uval->UnaryExpr.expr);
+						if (addr_inner != nullptr && addr_inner->kind == ::Ast_IndexExpr) {
+							ExprPtr mbase = lower_expr(ctx, addr_inner->IndexExpr.expr, nullptr, stmts);
+							const Type &mbt = unwrap_ref(mbase->type);
+							if (mbt.kind == TY_MAP) {
+								ExprPtr mkey = lower_expr(ctx, addr_inner->IndexExpr.index, mbt.key ? mbt.key.get() : nullptr, stmts);
+								if (mbt.key) mkey = coerce_to_type(mkey, *mbt.key, pos);
+								ExprPtr has_k = make_map_has(mbase, mkey, pos);
+								return op == ::Token_NotEq ? has_k : make_unary(UOP_NOT, has_k, Type::make_bool(), pos);
+							}
+						}
 						(void)lower_expr(ctx, val_ast, nullptr, stmts);
 						return make_bool(op == ::Token_NotEq, pos);
+					}
+					if (uval != nullptr && uval->kind == ::Ast_Ident) {
+						std::string pname = odin_str(uval->Ident.token.string);
+						std::string nil_name = pname + "$is_nil";
+						if (ctx->local_vars.count(nil_name) > 0) {
+							ExprPtr nv = make_var(nil_name, Type::make_bool(), pos);
+							return op == ::Token_CmpEq ? nv : make_unary(UOP_NOT, nv, Type::make_bool(), pos);
+						}
 					}
 					ExprPtr pv = lower_expr(ctx, val_ast, nullptr, stmts);
 					if (pv->kind == EX_VAR && !pv->name.empty()) {
@@ -4489,27 +4512,56 @@ struct Lowerer {
 				continue;
 			}
 			if (u->kind == ::Ast_IndexExpr) {
+				::Type *base_ot = ::type_of_expr(u->IndexExpr.expr);
+				::Type *base_bt = base_ot != nullptr ? ::base_type(base_ot) : nullptr;
+				if (base_bt != nullptr && base_bt->kind == ::Type_Pointer) {
+					base_bt = ::base_type(base_bt->Pointer.elem);
+				}
+				bool is_map_idx = (base_bt != nullptr && base_bt->kind == ::Type_Map) ||
+				                  (cur_ae && cur_ae->kind == EX_MAP_GET);
 				if (!collapsed_partial) {
 					PtrPathStep st;
-					st.kind = PtrPathStep::STEP_INDEX;
-					ExprPtr idx_e;
-					if (cur_ae && cur_ae->kind == EX_SLICE_GET && cur_ae->args.size() >= 2) {
-						idx_e = widen_index_to_bv64(cur_ae->args[1], pos);
+					if (is_map_idx) {
+						st.kind = PtrPathStep::STEP_MAP_KEY;
+						ExprPtr key_e;
+						if (cur_ae && cur_ae->kind == EX_MAP_GET && cur_ae->args.size() >= 2) {
+							key_e = cur_ae->args[1];
+						} else {
+							Type khint = (base_bt != nullptr && base_bt->kind == ::Type_Map)
+								? lower_type(base_bt->Map.key, pos)
+								: Type::make_unit();
+							key_e = lower_expr(ctx, u->IndexExpr.index, khint.kind != TY_UNIT ? &khint : nullptr, stmts);
+							if (khint.kind != TY_UNIT) key_e = coerce_to_type(key_e, khint, pos);
+						}
+						if (snapshot_indices && key_e && stmts != nullptr) {
+							std::string snap = fresh_tmp("pkey");
+							Type key_t = unwrap_ref(key_e->type);
+							ctx->local_vars[snap] = key_t;
+							stmts->push_back(make_assign_stmt(snap, key_t, key_e, pos));
+							key_e = make_var(snap, key_t, pos);
+						}
+						st.index_expr = key_e;
 					} else {
-						idx_e = widen_index_to_bv64(lower_expr(ctx, u->IndexExpr.index, nullptr, stmts), pos);
+						st.kind = PtrPathStep::STEP_INDEX;
+						ExprPtr idx_e;
+						if (cur_ae && cur_ae->kind == EX_SLICE_GET && cur_ae->args.size() >= 2) {
+							idx_e = widen_index_to_bv64(cur_ae->args[1], pos);
+						} else {
+							idx_e = widen_index_to_bv64(lower_expr(ctx, u->IndexExpr.index, nullptr, stmts), pos);
+						}
+						if (snapshot_indices && idx_e && stmts != nullptr) {
+							std::string snap = fresh_tmp("pidx");
+							Type idx_t = Type::make_bv(64, true);
+							ctx->local_vars[snap] = idx_t;
+							stmts->push_back(make_assign_stmt(snap, idx_t, idx_e, pos));
+							idx_e = make_var(snap, idx_t, pos);
+						}
+						st.index_expr = idx_e;
 					}
-					if (snapshot_indices && idx_e && stmts != nullptr) {
-						std::string snap = fresh_tmp("pidx");
-						Type idx_t = Type::make_bv(64, true);
-						ctx->local_vars[snap] = idx_t;
-						stmts->push_back(make_assign_stmt(snap, idx_t, idx_e, pos));
-						idx_e = make_var(snap, idx_t, pos);
-					}
-					st.index_expr = idx_e;
 					rev_steps.push_back(std::move(st));
 				}
 				u = u->IndexExpr.expr;
-				if (cur_ae && cur_ae->kind == EX_SLICE_GET && cur_ae->args.size() >= 2) {
+				if (cur_ae && (cur_ae->kind == EX_SLICE_GET || cur_ae->kind == EX_MAP_GET) && cur_ae->args.size() >= 2) {
 					cur_ae = cur_ae->args[0];
 				} else {
 					cur_ae = nullptr;
@@ -4668,7 +4720,8 @@ struct Lowerer {
 										provably_disjoint = true;
 										break;
 									}
-								} else if (ps.kind == PtrPathStep::STEP_INDEX && cs.kind == PtrPathStep::STEP_INDEX) {
+								} else if ((ps.kind == PtrPathStep::STEP_INDEX && cs.kind == PtrPathStep::STEP_INDEX) ||
+								           (ps.kind == PtrPathStep::STEP_MAP_KEY && cs.kind == PtrPathStep::STEP_MAP_KEY)) {
 									if (ps.index_expr && cs.index_expr) {
 										index_neqs.push_back(make_binary(BOP_NE, ps.index_expr, cs.index_expr, Type::make_bool(), false, pos));
 									}
@@ -5837,21 +5890,43 @@ struct Lowerer {
 
 		if (vd.names.count == 2 && vd.values.count == 1) {
 			::Ast *rhs0 = ::unparen_expr(vd.values[0]);
-			if (rhs0 != nullptr && rhs0->kind == ::Ast_IndexExpr) {
-				ExprPtr base = lower_expr(ctx, rhs0->IndexExpr.expr, nullptr, out);
+			bool is_addr_map_idx = (rhs0 != nullptr && rhs0->kind == ::Ast_UnaryExpr && rhs0->UnaryExpr.op.kind == ::Token_And &&
+			                        ::unparen_expr(rhs0->UnaryExpr.expr) != nullptr &&
+			                        ::unparen_expr(rhs0->UnaryExpr.expr)->kind == ::Ast_IndexExpr);
+			::Ast *map_idx_ast = is_addr_map_idx ? ::unparen_expr(rhs0->UnaryExpr.expr) : rhs0;
+			if (map_idx_ast != nullptr && map_idx_ast->kind == ::Ast_IndexExpr) {
+				ExprPtr base = lower_expr(ctx, map_idx_ast->IndexExpr.expr, nullptr, out);
 				const Type &bt = unwrap_ref(base->type);
 				if (bt.kind == TY_MAP && bt.elem) {
-					ExprPtr key = lower_expr(ctx, rhs0->IndexExpr.index, bt.key ? bt.key.get() : nullptr, out);
+					ExprPtr key = lower_expr(ctx, map_idx_ast->IndexExpr.index, bt.key ? bt.key.get() : nullptr, out);
 					if (bt.key) key = coerce_to_type(key, *bt.key, pos);
+					ExprPtr val_e = make_map_get(base, key, *bt.elem, pos);
+					ExprPtr has_e = make_map_has(base, key, pos);
 					if (!::is_blank_ident(vd.names[0])) {
 						std::string v0 = odin_str(vd.names[0]->Ident.token.string);
-						ctx->local_vars[v0] = *bt.elem;
-						out->push_back(make_assign_stmt(v0, *bt.elem, make_map_get(base, key, *bt.elem, pos), pos));
+						if (is_addr_map_idx) {
+							Type ptr_t = Type::make_ref(*bt.elem);
+							ctx->local_vars[v0] = ptr_t;
+							ctx->local_vars[v0 + "$is_nil"] = Type::make_bool();
+							::Entity *v0e = ::entity_of_node(vd.names[0]);
+							if (v0e != nullptr && v0e->type != nullptr) ctx->local_odin_types[v0] = v0e->type;
+							PtrArgTarget alias_tgt = extract_ptr_arg_target(ctx, rhs0, val_e, out, pos, true);
+							if (!alias_tgt.root_var.empty()) {
+								ctx->ptr_aliases[v0] = std::move(alias_tgt);
+							} else {
+								ctx->ptr_aliases.erase(v0);
+							}
+							out->push_back(make_assign_stmt(v0, ptr_t, val_e, pos));
+							out->push_back(make_assign_stmt(v0 + "$is_nil", Type::make_bool(), make_unary(UOP_NOT, has_e, Type::make_bool(), pos), pos));
+						} else {
+							ctx->local_vars[v0] = *bt.elem;
+							out->push_back(make_assign_stmt(v0, *bt.elem, val_e, pos));
+						}
 					}
 					if (!::is_blank_ident(vd.names[1])) {
 						std::string v1 = odin_str(vd.names[1]->Ident.token.string);
 						ctx->local_vars[v1] = Type::make_bool();
-						out->push_back(make_assign_stmt(v1, Type::make_bool(), make_map_has(base, key, pos), pos));
+						out->push_back(make_assign_stmt(v1, Type::make_bool(), has_e, pos));
 					}
 					return;
 				}
@@ -6128,6 +6203,16 @@ struct Lowerer {
 							st.pos = pos;
 							steps->push_back(st);
 							cur = make_slice_get(cur, ps.index_expr, et, pos);
+						} else if (ps.kind == PtrPathStep::STEP_MAP_KEY && ps.index_expr) {
+							Type et = bt.elem ? *bt.elem : Type::make_unit();
+							LValueStep st;
+							st.kind = LValueStep::STEP_MAP_KEY;
+							st.index_expr = ps.index_expr;
+							st.result_type = et;
+							st.base_before = cur;
+							st.pos = pos;
+							steps->push_back(st);
+							cur = make_map_get(cur, ps.index_expr, et, pos);
 						}
 					}
 					*leaf_read = cur;
@@ -6384,21 +6469,45 @@ struct Lowerer {
 
 		if (op == ::Token_Eq && as.lhs.count == 2 && as.rhs.count == 1) {
 			::Ast *rhs0 = ::unparen_expr(as.rhs[0]);
-			if (rhs0 != nullptr && rhs0->kind == ::Ast_IndexExpr) {
-				ExprPtr base = lower_expr(ctx, rhs0->IndexExpr.expr, nullptr, out);
+			bool is_addr_map_idx = (rhs0 != nullptr && rhs0->kind == ::Ast_UnaryExpr && rhs0->UnaryExpr.op.kind == ::Token_And &&
+			                        ::unparen_expr(rhs0->UnaryExpr.expr) != nullptr &&
+			                        ::unparen_expr(rhs0->UnaryExpr.expr)->kind == ::Ast_IndexExpr);
+			::Ast *map_idx_ast = is_addr_map_idx ? ::unparen_expr(rhs0->UnaryExpr.expr) : rhs0;
+			if (map_idx_ast != nullptr && map_idx_ast->kind == ::Ast_IndexExpr) {
+				ExprPtr base = lower_expr(ctx, map_idx_ast->IndexExpr.expr, nullptr, out);
 				const Type &bt = unwrap_ref(base->type);
 				if (bt.kind == TY_MAP && bt.elem) {
-					ExprPtr key = lower_expr(ctx, rhs0->IndexExpr.index, bt.key ? bt.key.get() : nullptr, out);
+					ExprPtr key = lower_expr(ctx, map_idx_ast->IndexExpr.index, bt.key ? bt.key.get() : nullptr, out);
 					if (bt.key) key = coerce_to_type(key, *bt.key, pos);
-					ExprPtr vals[2] = {make_map_get(base, key, *bt.elem, pos), make_map_has(base, key, pos)};
+					ExprPtr val_e = make_map_get(base, key, *bt.elem, pos);
+					ExprPtr has_e = make_map_has(base, key, pos);
+					ExprPtr vals[2] = {val_e, has_e};
+					if (is_addr_map_idx && !::is_blank_ident(as.lhs[0])) {
+						::Ast *lhs0_u = ::unparen_expr(as.lhs[0]);
+						if (lhs0_u != nullptr && lhs0_u->kind == ::Ast_Ident) {
+							std::string vn = odin_str(lhs0_u->Ident.token.string);
+							PtrArgTarget alias_tgt = extract_ptr_arg_target(ctx, rhs0, val_e, out, pos, true);
+							if (!alias_tgt.root_var.empty()) {
+								ctx->ptr_aliases[vn] = std::move(alias_tgt);
+							} else {
+								ctx->ptr_aliases.erase(vn);
+							}
+							ctx->raw_slice_views.erase(vn);
+						}
+					}
 					for (isize i = 0; i < 2; i++) {
 						if (::is_blank_ident(as.lhs[i])) continue;
 						std::string rv;
 						Type rt;
 						std::vector<LValueStep> steps;
 						ExprPtr lr;
-						if (decompose_lvalue(ctx, as.lhs[i], &rv, &rt, &steps, &lr, out)) {
-							commit_lvalue_assign(ctx, rv, rt, steps, vals[i], out, pos);
+						bool wrote_through_ptr = false;
+						if (decompose_lvalue(ctx, as.lhs[i], &rv, &rt, &steps, &lr, out, false, &wrote_through_ptr)) {
+							commit_lvalue_assign(ctx, rv, rt, steps, vals[i], out, pos, wrote_through_ptr);
+							if (is_addr_map_idx && i == 0 && !wrote_through_ptr && steps.empty() && rt.kind == TY_REF) {
+								ctx->local_vars[rv + "$is_nil"] = Type::make_bool();
+								out->push_back(make_assign_stmt(rv + "$is_nil", Type::make_bool(), make_unary(UOP_NOT, has_e, Type::make_bool(), pos), pos));
+							}
 						}
 					}
 					return;
