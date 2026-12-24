@@ -209,6 +209,9 @@ gb_internal void lb_build_constant_value_decl(lbProcedure *p, AstValueDecl *vd) 
 		if (e->kind != Entity_Procedure) {
 			continue;
 		}
+		if (verify_should_skip_codegen_entity(e)) {
+			continue;
+		}
 		GB_ASSERT (vd->values[i] != nullptr);
 
 		Ast *value = unparen_expr(vd->values[i]);
@@ -3700,6 +3703,9 @@ gb_internal void lb_build_assign_stmt(lbProcedure *p, AstAssignStmt *as) {
 
 
 gb_internal void lb_build_stmt(lbProcedure *p, Ast *node) {
+	if (verify_should_skip_codegen_ast(node)) {
+		return;
+	}
 	Ast *prev_stmt = p->curr_stmt;
 	defer (p->curr_stmt = prev_stmt);
 	p->curr_stmt = node;
@@ -3793,6 +3799,21 @@ gb_internal void lb_build_stmt(lbProcedure *p, Ast *node) {
 
 		bool is_static = false;
 		if (vd->names.count > 0) {
+			bool any_named = false;
+			bool all_erased = true;
+			for (Ast *name : vd->names) {
+				if (!is_blank_ident(name)) {
+					any_named = true;
+					Entity *e = entity_of_node(name);
+					if (e == nullptr || !verify_should_skip_codegen_entity(e)) {
+						all_erased = false;
+						break;
+					}
+				}
+			}
+			if (any_named && all_erased) {
+				return;
+			}
 			for (Ast *name : vd->names) {
 				if (!is_blank_ident(name)) {
 					GB_ASSERT(name->kind == Ast_Ident);

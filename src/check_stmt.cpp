@@ -2215,6 +2215,8 @@ gb_internal void check_range_stmt(CheckerContext *ctx, Ast *node, u32 mod_flags)
 		add_entity_and_decl_info(ctx, e->identifier, e, d);
 	}
 
+	verify_check_for_clauses(ctx, node);
+
 	check_stmt(ctx, rs->body, new_flags);
 
 	check_close_scope(ctx);
@@ -2897,6 +2899,8 @@ gb_internal void check_for_stmt(CheckerContext *ctx, Ast *node, u32 mod_flags) {
 			error(fs->post, "'for' statement post statement must be a simple statement");
 		}
 	}
+	verify_check_for_clauses(ctx, node);
+
 	check_stmt(ctx, fs->body, mod_flags);
 
 	check_close_scope(ctx);
@@ -3157,6 +3161,16 @@ gb_internal void check_stmt_internal(CheckerContext *ctx, Ast *node, u32 flags) 
 
 	case_ast_node(vd, ValueDecl, node);
 		check_value_decl_stmt(ctx, node, mod_flags);
+		if (verify_is_ghost_ast(node)) {
+			for (Ast *name : vd->names) {
+				if (name != nullptr && !is_blank_ident(name)) {
+					Entity *ve = entity_of_node(name);
+					if (ve != nullptr) {
+						verify_set_entity_ghost(ve);
+					}
+				}
+			}
+		}
 	case_end;
 	}
 }

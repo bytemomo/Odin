@@ -61,6 +61,7 @@ gb_global Timings global_timings = {0};
 
 #include "parser.hpp"
 #include "checker.hpp"
+#include "verify/verify_api.hpp"
 
 #include "asm_tables.cpp"
 
@@ -68,6 +69,7 @@ gb_global Timings global_timings = {0};
 #include "checker.cpp"
 #include "docs.cpp"
 #include "semantics_writer.cpp"
+#include "verify/verify_unity.cpp"
 
 #include "cached.cpp"
 
@@ -592,6 +594,15 @@ enum BuildFlagKind {
 	BuildFlag_Sanitize,
 	BuildFlag_LTO,
 
+	BuildFlag_Verify,
+	BuildFlag_VerifyFormat,
+	BuildFlag_VerifyCache,
+	BuildFlag_VerifyNoCache,
+	BuildFlag_VerifyZ3,
+	BuildFlag_VerifyDumpSmt,
+	BuildFlag_VerifyTimeout,
+	BuildFlag_DebugContracts,
+
 #if defined(GB_SYSTEM_WINDOWS)
 	BuildFlag_IgnoreVsSearch,
 	BuildFlag_ResourceFile,
@@ -798,6 +809,15 @@ gb_internal bool parse_build_flags(Array<String> args) {
 
 	add_flag(&build_flags, BuildFlag_Sanitize,                str_lit("sanitize"),                  BuildFlagParam_String,  Command__does_build, true);
 	add_flag(&build_flags, BuildFlag_LTO,                     str_lit("lto"),                       BuildFlagParam_String,  Command__does_build);
+
+	add_flag(&build_flags, BuildFlag_Verify,                  str_lit("verify"),                    BuildFlagParam_None,    Command__does_build | Command__does_check);
+	add_flag(&build_flags, BuildFlag_VerifyFormat,            str_lit("verify-format"),             BuildFlagParam_String,  Command__does_build | Command__does_check);
+	add_flag(&build_flags, BuildFlag_VerifyCache,             str_lit("verify-cache"),              BuildFlagParam_String,  Command__does_build | Command__does_check);
+	add_flag(&build_flags, BuildFlag_VerifyNoCache,           str_lit("verify-no-cache"),           BuildFlagParam_None,    Command__does_build | Command__does_check);
+	add_flag(&build_flags, BuildFlag_VerifyZ3,                str_lit("verify-z3"),                 BuildFlagParam_String,  Command__does_build | Command__does_check);
+	add_flag(&build_flags, BuildFlag_VerifyDumpSmt,           str_lit("verify-dump-smt"),           BuildFlagParam_String,  Command__does_build | Command__does_check);
+	add_flag(&build_flags, BuildFlag_VerifyTimeout,           str_lit("verify-timeout"),            BuildFlagParam_Integer, Command__does_build | Command__does_check);
+	add_flag(&build_flags, BuildFlag_DebugContracts,          str_lit("debug-contracts"),           BuildFlagParam_None,    Command__does_build | Command__does_check);
 
 
 #if defined(GB_SYSTEM_WINDOWS)
@@ -2014,6 +2034,50 @@ gb_internal bool parse_build_flags(Array<String> args) {
 								gb_printf_err("-lto:<string> options are 'thin' and 'thin-files'\n");
 								bad_flags = true;
 							}
+							break;
+
+						case BuildFlag_Verify:
+							global_verify_config.enabled = true;
+							break;
+						case BuildFlag_VerifyFormat:
+							GB_ASSERT(value.kind == ExactValue_String);
+							if (str_eq_ignore_case(value.value_string, str_lit("text"))) {
+								global_verify_config.format = VerifyFormat_Text;
+							} else if (str_eq_ignore_case(value.value_string, str_lit("json"))) {
+								global_verify_config.format = VerifyFormat_Json;
+							} else {
+								gb_printf_err("-verify-format:<string> options are 'text' and 'json'\n");
+								bad_flags = true;
+							}
+							break;
+						case BuildFlag_VerifyCache:
+							GB_ASSERT(value.kind == ExactValue_String);
+							global_verify_config.cache_dir = value.value_string;
+							break;
+						case BuildFlag_VerifyNoCache:
+							global_verify_config.no_cache = true;
+							break;
+						case BuildFlag_VerifyZ3:
+							GB_ASSERT(value.kind == ExactValue_String);
+							global_verify_config.z3_path = value.value_string;
+							break;
+						case BuildFlag_VerifyDumpSmt:
+							GB_ASSERT(value.kind == ExactValue_String);
+							global_verify_config.dump_smt_dir = value.value_string;
+							break;
+						case BuildFlag_VerifyTimeout: {
+							GB_ASSERT(value.kind == ExactValue_Integer);
+							i64 ms = big_int_to_i64(&value.value_integer);
+							if (ms <= 0) {
+								gb_printf_err("-verify-timeout must be greater than 0\n");
+								bad_flags = true;
+							} else {
+								global_verify_config.timeout_ms = cast(u32)ms;
+							}
+							break;
+						}
+						case BuildFlag_DebugContracts:
+							global_verify_config.debug_contracts = true;
 							break;
 
 
@@ -4427,6 +4491,17 @@ int main(int arg_count, char const **arg_ptr) {
 		build_context.command_kind = Command_check;
 		build_context.no_output_files = true;
 		init_filename = args[2];
+	} else if (command == "verify") {
+		if (args.count < 3) {
+			usage(args[0]);
+			return 1;
+		}
+		build_context.command_kind = Command_verify;
+		build_context.no_output_files = true;
+		build_context.no_entry_point = true;
+		global_verify_config.enabled = true;
+		global_verify_config.subcommand_verify = true;
+		init_filename = args[2];
 	} else if (command == "strip-semicolon") {
 		if (args.count < 3) {
 			usage(args[0]);
@@ -4869,6 +4944,7 @@ int main(int arg_count, char const **arg_ptr) {
 
 	MAIN_TIME_SECTION("parse files");
 
+	verify_state_init();
 	if (!init_parser(parser)) {
 		return 1;
 	}
@@ -4898,7 +4974,7 @@ int main(int arg_count, char const **arg_ptr) {
 		return 1;
 	}
 
-	if (build_context.cached && parser->total_seen_load_directive_count.load() == 0) {
+	if (!global_verify_config.enabled && build_context.cached && parser->total_seen_load_directive_count.load() == 0) {
 		MAIN_TIME_SECTION("check cached build (pre-semantic check)");
 		if (try_cached_build(checker, args)) {
 			restored_from_cache = true;
@@ -4923,6 +4999,20 @@ int main(int arg_count, char const **arg_ptr) {
 	}
 	if (any_warnings()) {
 		print_all_errors();
+	}
+
+	if (global_verify_config.enabled) {
+		MAIN_TIME_SECTION("formal verify");
+		int vrc = verify_run_checker(checker);
+		if (vrc != 0) {
+			return vrc;
+		}
+		if (global_verify_config.subcommand_verify) {
+			if (build_context.show_timings) {
+				show_timings(checker, &global_timings);
+			}
+			return 0;
+		}
 	}
 
 	if (build_context.command_kind == Command_test && checker->info.testing_procedures.count == 0) {
@@ -4983,7 +5073,7 @@ int main(int arg_count, char const **arg_ptr) {
 		return 0;
 	}
 
-	if (build_context.cached) {
+	if (!global_verify_config.enabled && build_context.cached) {
 		MAIN_TIME_SECTION("check cached build");
 		if (try_cached_build(checker, args)) {
 			restored_from_cache = true;

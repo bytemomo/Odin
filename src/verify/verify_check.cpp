@@ -1,0 +1,1131 @@
+gb_internal Scope *verify_make_temp_scope(Scope *parent) {
+	Scope *s = permanent_alloc_item<Scope>();
+	s->parent = parent;
+	s->flags = ScopeFlag_ContextDefined;
+	return s;
+}
+
+gb_internal Entity *verify_insert_binder(Scope *scope, Token tok, Type *type) {
+	if (tok.kind != Token_Ident || tok.string.len == 0 || tok.string == "_") {
+		return nullptr;
+	}
+	u32 hash = 0;
+	InternedString interned = string_interner_insert(tok.string, 0, &hash);
+	Entity *e = alloc_entity_variable(scope, tok, type, EntityState_Resolved);
+	e->interned_name.store(interned, std::memory_order_relaxed);
+	e->interned_name_hash.store(hash, std::memory_order_relaxed);
+	e->flags |= EntityFlag_Used;
+	scope_insert(scope, e);
+	return e;
+}
+
+gb_internal void verify_init_isolated_decl(DeclInfo *d, Scope *scope) {
+	d->scope = scope;
+}
+
+gb_internal void verify_destroy_isolated_decl(DeclInfo *d) {
+	gb_unused(d);
+}
+
+gb_internal bool verify_is_pure_builtin(BuiltinProcId id) {
+	if (id > BuiltinProc__atomic_begin && id < BuiltinProc__atomic_end) {
+		return id == BuiltinProc_atomic_type_is_lock_free;
+	}
+	switch (id) {
+	case BuiltinProc_alloca:
+	case BuiltinProc_trap:
+	case BuiltinProc_debug_trap:
+	case BuiltinProc_mem_copy:
+	case BuiltinProc_mem_copy_non_overlapping:
+	case BuiltinProc_mem_zero:
+	case BuiltinProc_mem_zero_volatile:
+	case BuiltinProc_volatile_store:
+	case BuiltinProc_unaligned_store:
+	case BuiltinProc_non_temporal_store:
+	case BuiltinProc_syscall:
+	case BuiltinProc_syscall_bsd:
+	case BuiltinProc_wasm_memory_grow:
+	case BuiltinProc_valgrind_client_request:
+	case BuiltinProc_c_va_start:
+	case BuiltinProc_c_va_end:
+	case BuiltinProc_c_va_copy:
+	case BuiltinProc_c_va_arg:
+	case BuiltinProc_objc_send:
+	case BuiltinProc_soa_copy_from_slice:
+	case BuiltinProc_simd_scatter:
+	case BuiltinProc_simd_masked_store:
+	case BuiltinProc_simd_masked_compress_store:
+		return false;
+	default:
+		return true;
+	}
+}
+
+gb_internal bool verify_is_pure_callee(Entity *e) {
+	if (e == nullptr) {
+		return false;
+	}
+	if (e->kind == Entity_Builtin) {
+		return verify_is_pure_builtin(cast(BuiltinProcId)e->Builtin.id);
+	}
+	if (e->kind != Entity_Procedure) {
+		return false;
+	}
+	if (verify_is_spec_proc(e)) {
+		return true;
+	}
+	if (verify_get_entity_proc_kind(e) == VerifyProc_Spec) {
+		return true;
+	}
+	VerifyClauseList *cl = verify_get_entity_clauses(e);
+	if (cl != nullptr && cl->is_pure) {
+		return true;
+	}
+	if (e->decl_info != nullptr && e->decl_info->proc_lit != nullptr) {
+		Ast *pl = e->decl_info->proc_lit;
+		if (verify_get_ast_proc_kind(pl) == VerifyProc_Spec) {
+			return true;
+		}
+		VerifyClauseList *acl = verify_get_ast_clauses(pl);
+		if (acl != nullptr && acl->is_pure) {
+			return true;
+		}
+	}
+	return false;
+}
+
+gb_internal void verify_check_purity_expr(Ast *node) {
+	if (node == nullptr) {
+		return;
+	}
+	VerifyExprNode *vn = verify_get_ast_expr(node);
+	if (vn != nullptr) {
+		verify_check_purity_expr(vn->range_lo);
+		verify_check_purity_expr(vn->range_hi);
+		verify_check_purity_expr(vn->arg0);
+		verify_check_purity_expr(vn->arg1);
+		verify_check_purity_expr(vn->max_len_expr);
+		return;
+	}
+	switch (node->kind) {
+	case Ast_ParenExpr:
+		verify_check_purity_expr(node->ParenExpr.expr);
+		break;
+	case Ast_UnaryExpr:
+		verify_check_purity_expr(node->UnaryExpr.expr);
+		break;
+	case Ast_BinaryExpr:
+		verify_check_purity_expr(node->BinaryExpr.left);
+		verify_check_purity_expr(node->BinaryExpr.right);
+		break;
+	case Ast_SelectorExpr:
+		verify_check_purity_expr(node->SelectorExpr.expr);
+		break;
+	case Ast_IndexExpr:
+		verify_check_purity_expr(node->IndexExpr.expr);
+		verify_check_purity_expr(node->IndexExpr.index);
+		break;
+	case Ast_SliceExpr:
+		verify_check_purity_expr(node->SliceExpr.expr);
+		verify_check_purity_expr(node->SliceExpr.low);
+		verify_check_purity_expr(node->SliceExpr.high);
+		break;
+	case Ast_DerefExpr:
+		verify_check_purity_expr(node->DerefExpr.expr);
+		break;
+	case Ast_TypeCast:
+		verify_check_purity_expr(node->TypeCast.expr);
+		break;
+	case Ast_AutoCast:
+		verify_check_purity_expr(node->AutoCast.expr);
+		break;
+	case Ast_TernaryIfExpr:
+		verify_check_purity_expr(node->TernaryIfExpr.cond);
+		verify_check_purity_expr(node->TernaryIfExpr.x);
+		verify_check_purity_expr(node->TernaryIfExpr.y);
+		break;
+	case Ast_TernaryWhenExpr:
+		verify_check_purity_expr(node->TernaryWhenExpr.cond);
+		verify_check_purity_expr(node->TernaryWhenExpr.x);
+		verify_check_purity_expr(node->TernaryWhenExpr.y);
+		break;
+	case Ast_OrElseExpr:
+		verify_check_purity_expr(node->OrElseExpr.x);
+		verify_check_purity_expr(node->OrElseExpr.y);
+		break;
+	case Ast_CompoundLit:
+		for (Ast *elem : node->CompoundLit.elems) {
+			if (elem != nullptr && elem->kind == Ast_FieldValue) {
+				verify_check_purity_expr(elem->FieldValue.value);
+			} else {
+				verify_check_purity_expr(elem);
+			}
+		}
+		break;
+	case Ast_CallExpr: {
+		Ast *proc = unparen_expr(node->CallExpr.proc);
+		if (proc != nullptr && proc->tav.mode != Addressing_Type && proc->tav.mode != Addressing_Invalid) {
+			if (proc->kind == Ast_BasicDirective && verify_get_ast_expr(proc) != nullptr) {
+				verify_check_purity_expr(proc);
+			} else if (proc->tav.mode == Addressing_Builtin) {
+				Entity *be = entity_of_node(proc);
+				if (be != nullptr && be->kind == Entity_Builtin) {
+					if (!verify_is_pure_builtin(cast(BuiltinProcId)be->Builtin.id)) {
+						error(node, "Impure builtin '%.*s' cannot be called inside a verification clause", LIT(be->token.string));
+					}
+				}
+			} else {
+				Entity *callee = entity_of_node(proc);
+				if (callee != nullptr && !verify_is_pure_callee(callee)) {
+					error(node, "Impure procedure '%.*s' cannot be called inside a verification clause; mark it 'spec' or add '[ #pure ]'", LIT(callee->token.string));
+				}
+			}
+		}
+		for (Ast *arg : node->CallExpr.args) {
+			if (arg != nullptr && arg->kind == Ast_FieldValue) {
+				verify_check_purity_expr(arg->FieldValue.value);
+			} else {
+				verify_check_purity_expr(arg);
+			}
+		}
+		break;
+	}
+	}
+}
+
+gb_internal void verify_check_bool_clause_expr(CheckerContext *ctx, Ast *expr, char const *label, bool check_purity) {
+	if (expr == nullptr) {
+		return;
+	}
+	Operand o = {};
+	check_expr_base(ctx, &o, expr, nullptr);
+	if (o.mode != Addressing_Invalid && o.type != nullptr && !is_type_boolean(o.type)) {
+		gbString ts = type_to_string(o.type);
+		error(expr, "Expected boolean expression in %s, got '%s'", label, ts);
+		gb_string_free(ts);
+	}
+	if (check_purity) {
+		verify_check_purity_expr(expr);
+	}
+}
+
+gb_internal void verify_check_int_clause_expr(CheckerContext *ctx, Ast *expr, char const *label) {
+	if (expr == nullptr) {
+		return;
+	}
+	Operand o = {};
+	check_expr_base(ctx, &o, expr, nullptr);
+	if (o.mode != Addressing_Invalid && o.type != nullptr && !is_type_integer(o.type)) {
+		gbString ts = type_to_string(o.type);
+		error(expr, "Expected integer expression in %s, got '%s'", label, ts);
+		gb_string_free(ts);
+	}
+}
+
+gb_internal void verify_check_attach_type_refinement(CheckerContext *c, Ast *type_node, Type *t) {
+	if (c == nullptr || type_node == nullptr || t == nullptr || t == t_invalid) {
+		return;
+	}
+	if (type_node->kind == Ast_StructType) {
+		return;
+	}
+	VerifyClauseList *cl = verify_get_ast_clauses(type_node);
+	if (cl == nullptr) {
+		return;
+	}
+	mutex_lock(&global_verify_state.mutex);
+	verify_state_ensure_init_locked();
+	bool *already = map_get(&global_verify_state.ast_refinement_checked, type_node);
+	if (already != nullptr && *already) {
+		mutex_unlock(&global_verify_state.mutex);
+		return;
+	}
+	map_set(&global_verify_state.ast_refinement_checked, type_node, true);
+	mutex_unlock(&global_verify_state.mutex);
+
+	for (VerifyClause const &item : cl->items) {
+		if (item.kind != VerifyClause_Refine) {
+			continue;
+		}
+		Scope *rscope = verify_make_temp_scope(c->scope);
+		Token binder_tok = item.binder;
+		if (binder_tok.kind != Token_Ident) {
+			binder_tok.kind = Token_Ident;
+			binder_tok.string = str_lit("it");
+			binder_tok.pos = item.token.pos;
+		}
+		verify_insert_binder(rscope, binder_tok, t);
+
+		DeclInfo dummy = {};
+		verify_init_isolated_decl(&dummy, rscope);
+		CheckerContext rctx = *c;
+		rctx.scope = rscope;
+		rctx.decl = &dummy;
+		rctx.curr_proc_decl = nullptr;
+		verify_check_bool_clause_expr(&rctx, item.expr, "type refinement", true);
+		verify_destroy_isolated_decl(&dummy);
+	}
+}
+
+gb_internal void verify_check_struct_clauses(CheckerContext *c, Ast *struct_node, Type *t) {
+	if (c == nullptr || struct_node == nullptr || t == nullptr || t == t_invalid) {
+		return;
+	}
+	VerifyClauseList *cl = verify_get_ast_clauses(struct_node);
+	if (cl == nullptr) {
+		return;
+	}
+	verify_set_type_clauses(t, cl);
+
+	for (VerifyClause const &item : cl->items) {
+		if (item.kind != VerifyClause_Refine && item.kind != VerifyClause_Inv) {
+			continue;
+		}
+		Scope *parent_scope = c->scope != nullptr && c->scope->parent != nullptr ? c->scope->parent : c->scope;
+		Scope *sscope = verify_make_temp_scope(parent_scope);
+		bool has_it_field = false;
+		if (t->kind == Type_Struct) {
+			for (Entity *field : t->Struct.fields) {
+				if (field == nullptr || field->kind != Entity_Variable) {
+					continue;
+				}
+				if (field->token.string == "it") {
+					has_it_field = true;
+				}
+				verify_insert_binder(sscope, field->token, field->type);
+			}
+		}
+		if (item.binder.kind == Token_Ident) {
+			verify_insert_binder(sscope, item.binder, t);
+		} else if (!has_it_field) {
+			Token it_tok = {};
+			it_tok.kind = Token_Ident;
+			it_tok.string = str_lit("it");
+			it_tok.pos = item.token.pos;
+			verify_insert_binder(sscope, it_tok, t);
+		}
+
+		DeclInfo dummy = {};
+		verify_init_isolated_decl(&dummy, sscope);
+		CheckerContext sctx = *c;
+		sctx.scope = sscope;
+		sctx.decl = &dummy;
+		sctx.curr_proc_decl = nullptr;
+		verify_check_bool_clause_expr(&sctx, item.expr, "struct invariant", true);
+		verify_destroy_isolated_decl(&dummy);
+	}
+}
+
+gb_internal void verify_check_proc_decl_meta(CheckerContext *c, Entity *e, Ast *proc_lit) {
+	gb_unused(c);
+	if (e == nullptr || proc_lit == nullptr) {
+		return;
+	}
+	VerifyProcKind kind = verify_get_ast_proc_kind(proc_lit);
+	if (kind != VerifyProc_None) {
+		switch (kind) {
+		case VerifyProc_Spec:
+			e->flags.fetch_or(EntityFlag_VerifySpec, std::memory_order_relaxed);
+			break;
+		case VerifyProc_Proof:
+			e->flags.fetch_or(EntityFlag_VerifyProof, std::memory_order_relaxed);
+			break;
+		case VerifyProc_Model:
+			e->flags.fetch_or(EntityFlag_VerifyModel, std::memory_order_relaxed);
+			break;
+		case VerifyProc_None:
+			break;
+		}
+		verify_set_entity_proc_kind(e, kind);
+	}
+	VerifyClauseList *cl = verify_get_ast_clauses(proc_lit);
+	if (cl != nullptr) {
+		verify_set_entity_clauses(e, cl);
+	}
+}
+
+gb_internal void verify_insert_tuple_binders(Scope *scope, Type *tuple_type) {
+	if (tuple_type == nullptr || tuple_type->kind != Type_Tuple) {
+		return;
+	}
+	for (Entity *v : tuple_type->Tuple.variables) {
+		if (v == nullptr || v->kind != Entity_Variable) {
+			continue;
+		}
+		if (v->token.kind == Token_Ident && v->token.string.len > 0 && v->token.string != "_") {
+			verify_insert_binder(scope, v->token, v->type);
+		}
+	}
+}
+
+gb_internal void verify_check_proc_clauses(CheckerContext *c, Entity *e, Ast *proc_lit) {
+	if (c == nullptr || e == nullptr || proc_lit == nullptr) {
+		return;
+	}
+	VerifyClauseList *cl = verify_get_ast_clauses(proc_lit);
+	if (cl == nullptr) {
+		return;
+	}
+	verify_set_entity_clauses(e, cl);
+
+	Type *proc_type = e->type != nullptr ? base_type(e->type) : nullptr;
+	if (proc_type == nullptr || proc_type->kind != Type_Proc) {
+		return;
+	}
+
+	Scope *pre_scope = verify_make_temp_scope(c->scope);
+	verify_insert_tuple_binders(pre_scope, proc_type->Proc.params);
+
+	Scope *post_scope = verify_make_temp_scope(c->scope);
+	verify_insert_tuple_binders(post_scope, proc_type->Proc.params);
+	verify_insert_tuple_binders(post_scope, proc_type->Proc.results);
+
+	DeclInfo pre_dummy = {};
+	verify_init_isolated_decl(&pre_dummy, pre_scope);
+	DeclInfo post_dummy = {};
+	verify_init_isolated_decl(&post_dummy, post_scope);
+	CheckerContext pre_ctx = *c;
+	pre_ctx.scope = pre_scope;
+	pre_ctx.decl = &pre_dummy;
+	pre_ctx.curr_proc_decl = nullptr;
+	CheckerContext post_ctx = *c;
+	post_ctx.scope = post_scope;
+	post_ctx.decl = &post_dummy;
+	post_ctx.curr_proc_decl = nullptr;
+
+	for (VerifyClause const &item : cl->items) {
+		switch (item.kind) {
+		case VerifyClause_Pre:
+			verify_check_bool_clause_expr(&pre_ctx, item.expr, "#pre clause", true);
+			break;
+		case VerifyClause_Post:
+			verify_check_bool_clause_expr(&post_ctx, item.expr, "#post clause", true);
+			break;
+		case VerifyClause_Inv:
+			verify_check_bool_clause_expr(&pre_ctx, item.expr, "#inv clause", true);
+			break;
+		case VerifyClause_Decreases:
+			verify_check_int_clause_expr(&pre_ctx, item.expr, "#decreases clause");
+			verify_check_purity_expr(item.expr);
+			break;
+		case VerifyClause_Mut:
+		case VerifyClause_Grows: {
+			if (item.expr != nullptr) {
+				Operand o = {};
+				check_expr_base(&pre_ctx, &o, item.expr, nullptr);
+			}
+			break;
+		}
+		case VerifyClause_Depth:
+			verify_check_int_clause_expr(&pre_ctx, item.expr, "#depth clause");
+			break;
+		case VerifyClause_States:
+			verify_check_int_clause_expr(&pre_ctx, item.expr, "#states clause");
+			break;
+		case VerifyClause_Unwind:
+			verify_check_int_clause_expr(&pre_ctx, item.expr, "#unwind clause");
+			break;
+		case VerifyClause_Refine:
+		case VerifyClause_NoOverflow:
+		case VerifyClause_Wrapping:
+		case VerifyClause_Trusted:
+		case VerifyClause_Pure:
+		case VerifyClause_Bmc:
+		case VerifyClause_Oom:
+			break;
+		}
+	}
+
+	verify_destroy_isolated_decl(&pre_dummy);
+	verify_destroy_isolated_decl(&post_dummy);
+}
+
+gb_internal void verify_check_for_clauses(CheckerContext *c, Ast *for_node) {
+	if (c == nullptr || for_node == nullptr) {
+		return;
+	}
+	VerifyClauseList *cl = verify_get_ast_clauses(for_node);
+	if (cl == nullptr) {
+		return;
+	}
+	DeclInfo dummy = {};
+	verify_init_isolated_decl(&dummy, c->scope);
+	CheckerContext lctx = *c;
+	lctx.decl = &dummy;
+	for (VerifyClause const &item : cl->items) {
+		switch (item.kind) {
+		case VerifyClause_Inv:
+			verify_check_bool_clause_expr(&lctx, item.expr, "loop #inv clause", true);
+			break;
+		case VerifyClause_Decreases:
+			verify_check_int_clause_expr(&lctx, item.expr, "loop #decreases clause");
+			verify_check_purity_expr(item.expr);
+			break;
+		case VerifyClause_NoOverflow:
+		case VerifyClause_Wrapping:
+		case VerifyClause_Unwind:
+			if (item.kind == VerifyClause_Unwind) {
+				verify_check_int_clause_expr(&lctx, item.expr, "loop #unwind clause");
+			}
+			break;
+		default:
+			error(item.token, "Clause '#%.*s' is not valid on a loop", LIT(item.token.string));
+			break;
+		}
+	}
+	verify_destroy_isolated_decl(&dummy);
+}
+
+gb_internal bool verify_check_verify_expr(CheckerContext *c, Ast *node, Operand *o, Type *type_hint) {
+	VerifyExprNode *vn = verify_get_ast_expr(node);
+	if (vn == nullptr) {
+		return false;
+	}
+	switch (vn->kind) {
+	case VerifyExpr_None:
+		return false;
+
+	case VerifyExpr_Implies: {
+		Operand lhs = {};
+		Operand rhs = {};
+		check_expr_base(c, &lhs, vn->arg0, nullptr);
+		check_expr_base(c, &rhs, vn->arg1, nullptr);
+		if (lhs.mode != Addressing_Invalid && lhs.type != nullptr && !is_type_boolean(lhs.type)) {
+			error(vn->arg0, "Left operand of '=>' must be boolean");
+		}
+		if (rhs.mode != Addressing_Invalid && rhs.type != nullptr && !is_type_boolean(rhs.type)) {
+			error(vn->arg1, "Right operand of '=>' must be boolean");
+		}
+		o->mode = Addressing_Value;
+		o->type = t_bool;
+		o->expr = node;
+		return true;
+	}
+
+	case VerifyExpr_Old: {
+		Operand inner = {};
+		check_expr_base(c, &inner, vn->arg0, type_hint);
+		if (inner.mode == Addressing_Invalid || inner.type == nullptr) {
+			o->mode = Addressing_Invalid;
+			o->type = t_invalid;
+		} else {
+			o->mode = Addressing_Value;
+			o->type = inner.type;
+		}
+		o->expr = node;
+		return true;
+	}
+
+	case VerifyExpr_Int: {
+		Operand inner = {};
+		check_expr_base(c, &inner, vn->arg0, nullptr);
+		if (inner.mode != Addressing_Invalid && inner.type != nullptr &&
+		    !is_type_integer(inner.type)) {
+			gbString ts = type_to_string(inner.type);
+			error(vn->arg0, "'#int' expects an integer expression, got '%s'", ts);
+			gb_string_free(ts);
+		}
+		mutex_lock(&global_verify_state.mutex);
+		verify_state_ensure_init_locked();
+		map_set(&global_verify_state.ast_math_int, node, true);
+		mutex_unlock(&global_verify_state.mutex);
+		o->mode = Addressing_Value;
+		o->type = build_context.bedrock ? t_int : t_i128;
+		o->expr = node;
+		return true;
+	}
+
+	case VerifyExpr_Forall:
+	case VerifyExpr_Exists: {
+		Scope *qscope = verify_make_temp_scope(c->scope);
+		Type *binder_type = t_int;
+		if (vn->is_range_quant) {
+			Operand lo = {};
+			Operand hi = {};
+			check_expr_base(c, &lo, vn->range_lo, nullptr);
+			check_expr_base(c, &hi, vn->range_hi, nullptr);
+			if (lo.mode != Addressing_Invalid && lo.type != nullptr && !is_type_integer(lo.type)) {
+				error(vn->range_lo, "Quantifier range lower bound must be an integer");
+			}
+			if (hi.mode != Addressing_Invalid && hi.type != nullptr && !is_type_integer(hi.type)) {
+				error(vn->range_hi, "Quantifier range upper bound must be an integer");
+			}
+			if (lo.type != nullptr && is_type_typed(lo.type) && is_type_integer(lo.type)) {
+				binder_type = lo.type;
+			} else if (hi.type != nullptr && is_type_typed(hi.type) && is_type_integer(hi.type)) {
+				binder_type = hi.type;
+			}
+		} else {
+			binder_type = check_type(c, vn->type_expr);
+			if (binder_type == nullptr) {
+				binder_type = t_invalid;
+			}
+		}
+		verify_insert_binder(qscope, vn->binder, binder_type);
+
+		CheckerContext qctx = *c;
+		qctx.scope = qscope;
+		Operand body = {};
+		check_expr_base(&qctx, &body, vn->arg0, nullptr);
+		if (body.mode != Addressing_Invalid && body.type != nullptr && !is_type_boolean(body.type)) {
+			error(vn->arg0, "Quantifier body must be boolean");
+		}
+		o->mode = Addressing_Value;
+		o->type = t_bool;
+		o->expr = node;
+		return true;
+	}
+
+	case VerifyExpr_Assert:
+	case VerifyExpr_Assume: {
+		DeclInfo dummy = {};
+		verify_init_isolated_decl(&dummy, c->scope);
+		CheckerContext actx = *c;
+		actx.decl = &dummy;
+		verify_check_bool_clause_expr(&actx, vn->arg0, vn->kind == VerifyExpr_Assert ? "#assert" : "#assume", true);
+		verify_destroy_isolated_decl(&dummy);
+		o->mode = Addressing_NoValue;
+		o->type = t_invalid;
+		o->expr = node;
+		return true;
+	}
+
+	case VerifyExpr_Any: {
+		Type *t = check_type(c, vn->type_expr);
+		if (vn->max_len_expr != nullptr) {
+			verify_check_int_clause_expr(c, vn->max_len_expr, "#any max_len");
+		}
+		if (t == nullptr || t == t_invalid) {
+			o->mode = Addressing_Invalid;
+			o->type = t_invalid;
+		} else {
+			o->mode = Addressing_Value;
+			o->type = t;
+		}
+		o->expr = node;
+		return true;
+	}
+
+	case VerifyExpr_Ghost: {
+		DeclInfo dummy = {};
+		verify_init_isolated_decl(&dummy, c->scope);
+		CheckerContext gctx = *c;
+		gctx.decl = &dummy;
+		check_expr_base(&gctx, o, vn->arg0, type_hint);
+		verify_destroy_isolated_decl(&dummy);
+		o->expr = node;
+		return true;
+	}
+	}
+	return false;
+}
+
+gb_internal bool verify_is_math_int_ast(Ast *node) {
+	if (node == nullptr) {
+		return false;
+	}
+	node = unparen_expr(node);
+	if (node == nullptr) {
+		return false;
+	}
+	if (node->kind == Ast_UnaryExpr && (node->UnaryExpr.op.kind == Token_Add || node->UnaryExpr.op.kind == Token_Sub)) {
+		return verify_is_math_int_ast(node->UnaryExpr.expr);
+	}
+	mutex_lock(&global_verify_state.mutex);
+	bool found = false;
+	if (global_verify_state.initialized) {
+		bool *v = map_get(&global_verify_state.ast_math_int, node);
+		found = (v != nullptr && *v);
+	}
+	mutex_unlock(&global_verify_state.mutex);
+	return found;
+}
+
+gb_internal void verify_promote_math_int_binary(CheckerContext *c, Ast *node, TokenKind op, Operand *x, Operand *y) {
+	gb_unused(c);
+	if (x == nullptr || y == nullptr || x->type == nullptr || y->type == nullptr) {
+		return;
+	}
+	bool x_mi = verify_is_math_int_ast(x->expr);
+	bool y_mi = verify_is_math_int_ast(y->expr);
+	if (!x_mi && !y_mi) {
+		return;
+	}
+	if (!is_type_integer(x->type) || !is_type_integer(y->type)) {
+		return;
+	}
+	Type *mi_type = build_context.bedrock ? t_int : t_i128;
+	if (!are_types_identical(x->type, mi_type)) {
+		x->type = mi_type;
+		if (x->mode == Addressing_Constant) {
+			x->mode = Addressing_Value;
+		}
+	}
+	if (!are_types_identical(y->type, mi_type)) {
+		y->type = mi_type;
+		if (y->mode == Addressing_Constant) {
+			y->mode = Addressing_Value;
+		}
+	}
+	if (!token_is_comparison(op) && node != nullptr) {
+		mutex_lock(&global_verify_state.mutex);
+		verify_state_ensure_init_locked();
+		map_set(&global_verify_state.ast_math_int, node, true);
+		mutex_unlock(&global_verify_state.mutex);
+	}
+}
+
+gb_internal bool verify_should_skip_vet_unused(Entity *e) {
+	return verify_is_erased_entity(e);
+}
+
+gb_internal bool verify_should_skip_codegen_entity(Entity *e) {
+	return verify_is_erased_entity(e);
+}
+
+gb_internal bool verify_should_skip_codegen_ast(Ast *node) {
+	if (node == nullptr) {
+		return false;
+	}
+	if (verify_is_ghost_ast(node)) {
+		return true;
+	}
+	if (verify_get_ast_proc_kind(node) != VerifyProc_None) {
+		return true;
+	}
+	VerifyExprNode *vn = verify_get_ast_expr(node);
+	if (vn != nullptr && (vn->kind == VerifyExpr_Assert || vn->kind == VerifyExpr_Assume || vn->kind == VerifyExpr_Ghost)) {
+		return true;
+	}
+	if (node->kind == Ast_ExprStmt && node->ExprStmt.expr != nullptr) {
+		VerifyExprNode *evn = verify_get_ast_expr(node->ExprStmt.expr);
+		if (evn != nullptr && (evn->kind == VerifyExpr_Assert || evn->kind == VerifyExpr_Assume || evn->kind == VerifyExpr_Ghost)) {
+			return true;
+		}
+	}
+	return false;
+}
+
+gb_internal bool verify_should_skip_codegen_field(Entity *field) {
+	return verify_is_ghost_entity(field);
+}
+
+gb_internal bool verify_is_assert_like_callee(Entity *e) {
+	if (e == nullptr || e->kind != Entity_Procedure) {
+		return false;
+	}
+	String name = e->token.string;
+	if (name != "assert" && name != "assertf" && name != "ensure" && name != "panic" && name != "panicf") {
+		return false;
+	}
+	if (e->pkg == nullptr) {
+		return true;
+	}
+	String pkg = e->pkg->name;
+	return pkg == "log" || pkg == "runtime" || pkg == "builtin" || pkg == "base";
+}
+
+gb_internal bool verify_lhs_writes_nonlocal_or_ptr(Ast *lhs, Scope *proc_scope) {
+	Ast *cur = unparen_expr(lhs);
+	while (cur != nullptr) {
+		if (cur->kind == Ast_DerefExpr) {
+			return true;
+		}
+		if (cur->kind == Ast_SelectorExpr) {
+			Type *bt = type_of_expr(cur->SelectorExpr.expr);
+			if (bt != nullptr && base_type(bt)->kind == Type_Pointer) {
+				return true;
+			}
+			cur = unparen_expr(cur->SelectorExpr.expr);
+			continue;
+		}
+		if (cur->kind == Ast_IndexExpr) {
+			Type *bt = type_of_expr(cur->IndexExpr.expr);
+			if (bt != nullptr) {
+				Type *ubt = base_type(bt);
+				if (ubt->kind == Type_Pointer || ubt->kind == Type_Slice || ubt->kind == Type_DynamicArray || ubt->kind == Type_MultiPointer) {
+					return true;
+				}
+			}
+			cur = unparen_expr(cur->IndexExpr.expr);
+			continue;
+		}
+		if (cur->kind == Ast_Ident) {
+			Entity *e = entity_of_node(cur);
+			if (e != nullptr && e->kind == Entity_Variable && e->scope != nullptr) {
+				if ((e->scope->flags & (ScopeFlag_Pkg | ScopeFlag_File | ScopeFlag_Global)) != 0) {
+					return true;
+				}
+				if (proc_scope != nullptr) {
+					bool inside_proc = false;
+					for (Scope *s = e->scope; s != nullptr; s = s->parent) {
+						if (s == proc_scope) {
+							inside_proc = true;
+							break;
+						}
+					}
+					if (!inside_proc) {
+						return true;
+					}
+				}
+			}
+			return false;
+		}
+		return false;
+	}
+	return false;
+}
+
+gb_internal bool verify_is_unsafe_ptr_type(Type *t) {
+	if (t == nullptr) {
+		return false;
+	}
+	Type *bt = base_type(t);
+	if (bt == nullptr) {
+		return false;
+	}
+	if (bt->kind == Type_Pointer || bt->kind == Type_MultiPointer) {
+		return true;
+	}
+	if (bt->kind == Type_Basic && bt->Basic.kind == Basic_rawptr) {
+		return true;
+	}
+	return false;
+}
+
+gb_internal void verify_walk_proc_body(Ast *node, bool check_ghost, bool check_pure, bool check_strict, Scope *proc_scope) {
+	if (node == nullptr) {
+		return;
+	}
+	if (verify_is_ghost_ast(node)) {
+		return;
+	}
+	VerifyExprNode *vn = verify_get_ast_expr(node);
+	if (vn != nullptr) {
+		if (vn->kind == VerifyExpr_Assert || vn->kind == VerifyExpr_Assume || vn->kind == VerifyExpr_Ghost) {
+			return;
+		}
+		return;
+	}
+
+	switch (node->kind) {
+	case Ast_Ident: {
+		if (check_ghost) {
+			Entity *e = entity_of_node(node);
+			if (e != nullptr && verify_is_ghost_entity(e)) {
+				error(node, "Ghost variable '%.*s' cannot be used in non-ghost runtime code", LIT(e->token.string));
+			} else if (e != nullptr && (verify_is_spec_proc(e) || verify_is_proof_proc(e) || verify_is_model_proc(e))) {
+				error(node, "Verification-only declaration '%.*s' cannot be referenced in non-ghost runtime code", LIT(e->token.string));
+			}
+		}
+		break;
+	}
+	case Ast_ParenExpr:
+		verify_walk_proc_body(node->ParenExpr.expr, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_UnaryExpr:
+		verify_walk_proc_body(node->UnaryExpr.expr, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_BinaryExpr:
+		verify_walk_proc_body(node->BinaryExpr.left, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->BinaryExpr.right, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_SelectorExpr:
+		verify_walk_proc_body(node->SelectorExpr.expr, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_IndexExpr:
+		verify_walk_proc_body(node->IndexExpr.expr, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->IndexExpr.index, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_SliceExpr:
+		verify_walk_proc_body(node->SliceExpr.expr, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->SliceExpr.low, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->SliceExpr.high, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_DerefExpr:
+		verify_walk_proc_body(node->DerefExpr.expr, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_TypeCast:
+		if (check_strict) {
+			if (node->TypeCast.token.kind == Token_transmute) {
+				error(node, "'transmute' is forbidden in '#+verify strict' files");
+			} else if (verify_is_unsafe_ptr_type(type_of_expr(node)) || verify_is_unsafe_ptr_type(type_of_expr(node->TypeCast.expr))) {
+				error(node, "Pointer or rawptr cast is forbidden in '#+verify strict' files");
+			}
+		}
+		verify_walk_proc_body(node->TypeCast.expr, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_AutoCast:
+		if (check_strict && (verify_is_unsafe_ptr_type(type_of_expr(node)) || verify_is_unsafe_ptr_type(type_of_expr(node->AutoCast.expr)))) {
+			error(node, "Pointer or rawptr cast is forbidden in '#+verify strict' files");
+		}
+		verify_walk_proc_body(node->AutoCast.expr, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_TypeAssertion:
+		verify_walk_proc_body(node->TypeAssertion.expr, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_TernaryIfExpr:
+		verify_walk_proc_body(node->TernaryIfExpr.cond, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->TernaryIfExpr.x, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->TernaryIfExpr.y, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_TernaryWhenExpr:
+		verify_walk_proc_body(node->TernaryWhenExpr.x, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->TernaryWhenExpr.y, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_OrElseExpr:
+		verify_walk_proc_body(node->OrElseExpr.x, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->OrElseExpr.y, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_OrReturnExpr:
+		verify_walk_proc_body(node->OrReturnExpr.expr, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_OrBranchExpr:
+		verify_walk_proc_body(node->OrBranchExpr.expr, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_TagExpr:
+		verify_walk_proc_body(node->TagExpr.expr, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_Ellipsis:
+		verify_walk_proc_body(node->Ellipsis.expr, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_MatrixIndexExpr:
+		verify_walk_proc_body(node->MatrixIndexExpr.expr, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->MatrixIndexExpr.row_index, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->MatrixIndexExpr.column_index, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_SelectorCallExpr:
+		verify_walk_proc_body(node->SelectorCallExpr.expr, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->SelectorCallExpr.call, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_ProcLit: {
+		VerifyClauseList *pcl = verify_get_ast_clauses(node);
+		if (check_strict && pcl != nullptr && pcl->is_trusted) {
+			bool reported = false;
+			for (VerifyClause const &item : pcl->items) {
+				if (item.kind == VerifyClause_Trusted) {
+					error(item.token, "Clause '#trusted' is forbidden in '#+verify strict' files");
+					reported = true;
+				}
+			}
+			if (!reported) {
+				error(node, "Clause '#trusted' is forbidden in '#+verify strict' files");
+			}
+		}
+		bool inner_pure = (pcl != nullptr && pcl->is_pure && !pcl->is_trusted);
+		Scope *inner_scope = nullptr;
+		if (node->ProcLit.type != nullptr && node->ProcLit.type->kind == Ast_ProcType) {
+			inner_scope = node->ProcLit.type->ProcType.scope;
+		}
+		if (node->ProcLit.body != nullptr) {
+			verify_walk_proc_body(node->ProcLit.body, check_ghost, inner_pure, check_strict, inner_scope);
+		}
+		break;
+	}
+	case Ast_CompoundLit:
+		for (Ast *elem : node->CompoundLit.elems) {
+			if (elem != nullptr && elem->kind == Ast_FieldValue) {
+				verify_walk_proc_body(elem->FieldValue.value, check_ghost, check_pure, check_strict, proc_scope);
+			} else {
+				verify_walk_proc_body(elem, check_ghost, check_pure, check_strict, proc_scope);
+			}
+		}
+		break;
+	case Ast_CallExpr: {
+		Ast *proc = unparen_expr(node->CallExpr.proc);
+		if (check_strict && proc != nullptr && proc->tav.mode == Addressing_Type) {
+			bool unsafe_ptr = verify_is_unsafe_ptr_type(type_of_expr(node)) || verify_is_unsafe_ptr_type(proc->tav.type);
+			if (!unsafe_ptr && node->CallExpr.args.count >= 1) {
+				unsafe_ptr = verify_is_unsafe_ptr_type(type_of_expr(node->CallExpr.args[0]));
+			}
+			if (unsafe_ptr) {
+				error(node, "Pointer or rawptr cast is forbidden in '#+verify strict' files");
+			}
+		}
+		if (proc != nullptr && proc->tav.mode != Addressing_Type && proc->tav.mode != Addressing_Invalid) {
+			if (proc->kind != Ast_Ident) {
+				verify_walk_proc_body(proc, check_ghost, check_pure, check_strict, proc_scope);
+			}
+			if (proc->tav.mode == Addressing_Builtin) {
+				if (check_pure) {
+					Entity *be = entity_of_node(proc);
+					if (be != nullptr && be->kind == Entity_Builtin && !verify_is_pure_builtin(cast(BuiltinProcId)be->Builtin.id)) {
+						error(node, "Impure builtin '%.*s' cannot be called inside a '#pure' procedure", LIT(be->token.string));
+					}
+				}
+			} else {
+				Entity *callee = entity_of_node(proc);
+				if (check_ghost && callee != nullptr && (verify_is_spec_proc(callee) || verify_is_proof_proc(callee) || verify_is_model_proc(callee))) {
+					error(node, "Verification-only declaration '%.*s' cannot be called in non-ghost runtime code", LIT(callee->token.string));
+				}
+				if (check_pure && callee != nullptr && !verify_is_pure_callee(callee) && !verify_is_assert_like_callee(callee)) {
+					error(node, "Impure procedure '%.*s' cannot be called inside a '#pure' procedure", LIT(callee->token.string));
+				}
+			}
+		}
+		for (Ast *arg : node->CallExpr.args) {
+			if (arg != nullptr && arg->kind == Ast_FieldValue) {
+				verify_walk_proc_body(arg->FieldValue.value, check_ghost, check_pure, check_strict, proc_scope);
+			} else {
+				verify_walk_proc_body(arg, check_ghost, check_pure, check_strict, proc_scope);
+			}
+		}
+		break;
+	}
+	case Ast_BlockStmt:
+		for (Ast *st : node->BlockStmt.stmts) {
+			verify_walk_proc_body(st, check_ghost, check_pure, check_strict, proc_scope);
+		}
+		break;
+	case Ast_ExprStmt:
+		verify_walk_proc_body(node->ExprStmt.expr, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_ValueDecl:
+		for (Ast *val : node->ValueDecl.values) {
+			if (val != nullptr && (node->ValueDecl.is_mutable || val->kind != Ast_ProcLit)) {
+				verify_walk_proc_body(val, check_ghost, check_pure, check_strict, proc_scope);
+			}
+		}
+		break;
+	case Ast_AssignStmt:
+		for (Ast *lhs : node->AssignStmt.lhs) {
+			if (is_blank_ident(lhs)) continue;
+			if (check_pure && verify_lhs_writes_nonlocal_or_ptr(lhs, proc_scope)) {
+				error(lhs, "Cannot mutate non-local or pointer memory inside a '#pure' procedure");
+			}
+			verify_walk_proc_body(lhs, check_ghost, check_pure, check_strict, proc_scope);
+		}
+		for (Ast *rhs : node->AssignStmt.rhs) {
+			verify_walk_proc_body(rhs, check_ghost, check_pure, check_strict, proc_scope);
+		}
+		break;
+	case Ast_IfStmt:
+		verify_walk_proc_body(node->IfStmt.init, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->IfStmt.cond, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->IfStmt.body, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->IfStmt.else_stmt, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_WhenStmt:
+		if (node->WhenStmt.is_cond_determined) {
+			verify_walk_proc_body(node->WhenStmt.determined_cond ? node->WhenStmt.body : node->WhenStmt.else_stmt, check_ghost, check_pure, check_strict, proc_scope);
+		} else {
+			verify_walk_proc_body(node->WhenStmt.body, check_ghost, check_pure, check_strict, proc_scope);
+			verify_walk_proc_body(node->WhenStmt.else_stmt, check_ghost, check_pure, check_strict, proc_scope);
+		}
+		break;
+	case Ast_ForStmt:
+		verify_walk_proc_body(node->ForStmt.init, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->ForStmt.cond, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->ForStmt.post, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->ForStmt.body, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_RangeStmt:
+		verify_walk_proc_body(node->RangeStmt.init, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->RangeStmt.expr, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->RangeStmt.body, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_UnrollRangeStmt:
+		verify_walk_proc_body(node->UnrollRangeStmt.init, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->UnrollRangeStmt.expr, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->UnrollRangeStmt.body, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_UsingStmt:
+		for (Ast *item : node->UsingStmt.list) {
+			verify_walk_proc_body(item, check_ghost, check_pure, check_strict, proc_scope);
+		}
+		break;
+	case Ast_SwitchStmt:
+		verify_walk_proc_body(node->SwitchStmt.init, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->SwitchStmt.tag, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->SwitchStmt.body, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_TypeSwitchStmt:
+		verify_walk_proc_body(node->TypeSwitchStmt.tag, check_ghost, check_pure, check_strict, proc_scope);
+		verify_walk_proc_body(node->TypeSwitchStmt.body, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	case Ast_CaseClause:
+		for (Ast *item : node->CaseClause.list) {
+			verify_walk_proc_body(item, check_ghost, check_pure, check_strict, proc_scope);
+		}
+		for (Ast *st : node->CaseClause.stmts) {
+			verify_walk_proc_body(st, check_ghost, check_pure, check_strict, proc_scope);
+		}
+		break;
+	case Ast_ReturnStmt:
+		for (Ast *r : node->ReturnStmt.results) {
+			verify_walk_proc_body(r, check_ghost, check_pure, check_strict, proc_scope);
+		}
+		break;
+	case Ast_DeferStmt:
+		verify_walk_proc_body(node->DeferStmt.stmt, check_ghost, check_pure, check_strict, proc_scope);
+		break;
+	}
+}
+
+gb_internal void verify_check_post_pass(Checker *c) {
+	if (c == nullptr) {
+		return;
+	}
+	bool any_verify = false;
+	for (auto const &entry : c->info.files) {
+		if (verify_file_enabled(entry.value)) {
+			any_verify = true;
+			break;
+		}
+	}
+	if (!any_verify) {
+		return;
+	}
+
+	for (Entity *e : c->info.entities) {
+		if (e == nullptr) continue;
+		if (e->file == nullptr || !verify_file_enabled(e->file)) continue;
+		bool is_strict = verify_file_strict(e->file);
+		if (e->kind == Entity_Variable || e->kind == Entity_Constant) {
+			if (is_strict && !verify_is_ghost_entity(e) &&
+			    e->scope != nullptr && (e->scope->flags & (ScopeFlag_Pkg | ScopeFlag_File | ScopeFlag_Global)) != 0 &&
+			    e->decl_info != nullptr && e->decl_info->init_expr != nullptr) {
+				verify_walk_proc_body(e->decl_info->init_expr, true, false, true, nullptr);
+			}
+			continue;
+		}
+		if (e->kind != Entity_Procedure) continue;
+		Ast *pl = (e->decl_info != nullptr) ? e->decl_info->proc_lit : nullptr;
+		VerifyClauseList *cl = verify_get_entity_clauses(e);
+		if (cl == nullptr && pl != nullptr) {
+			cl = verify_get_ast_clauses(pl);
+		}
+		if (is_strict && cl != nullptr && cl->is_trusted) {
+			bool reported = false;
+			for (VerifyClause const &item : cl->items) {
+				if (item.kind == VerifyClause_Trusted) {
+					error(item.token, "Clause '#trusted' is forbidden in '#+verify strict' files");
+					reported = true;
+				}
+			}
+			if (!reported) {
+				error(e->token, "Clause '#trusted' is forbidden in '#+verify strict' files");
+			}
+		}
+		if (pl == nullptr || pl->kind != Ast_ProcLit || pl->ProcLit.body == nullptr) continue;
+
+		bool is_erased = verify_is_erased_entity(e);
+		bool is_pure = (cl != nullptr && cl->is_pure && !cl->is_trusted);
+		if (is_pure && cl != nullptr) {
+			for (VerifyClause const &item : cl->items) {
+				if (item.kind == VerifyClause_Mut || item.kind == VerifyClause_Grows) {
+					error(item.token, "Clause '#%.*s' is not allowed on a '#pure' procedure", LIT(item.token.string));
+				}
+			}
+		}
+
+		bool check_ghost = !is_erased;
+		if (!check_ghost && !is_pure && !is_strict) continue;
+
+		Scope *proc_scope = nullptr;
+		if (pl->ProcLit.type != nullptr && pl->ProcLit.type->kind == Ast_ProcType) {
+			proc_scope = pl->ProcLit.type->ProcType.scope;
+		}
+		verify_walk_proc_body(pl->ProcLit.body, check_ghost, is_pure, is_strict, proc_scope);
+	}
+}

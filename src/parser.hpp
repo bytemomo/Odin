@@ -123,6 +123,8 @@ enum AstFileFlag : u32 {
 	AstFile_IsLazy    = 1<<4,
 
 	AstFile_NoInstrumentation = 1<<5,
+	AstFile_Verify            = 1<<6,
+	AstFile_VerifyStrict      = 1<<7,
 };
 
 enum AstDelayQueueKind {

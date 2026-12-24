@@ -798,6 +798,7 @@ gb_internal void check_scope_usage_internal(Checker *c, Scope *scope, u64 vet_fl
 	for (auto const &entry : scope->elements) {
 		Entity *e = entry.value;
 		if (e == nullptr) continue;
+		if (verify_should_skip_vet_unused(e)) continue;
 
 		vet_flags = original_vet_flags;
 		if (per_entity) {
@@ -3228,7 +3229,7 @@ gb_internal WORKER_TASK_PROC(add_dependency_to_set_worker) {
 
 
 gb_internal void add_dependency_to_set_threaded(Checker *c, Entity *entity) {
-	if (entity == nullptr || entity->min_dep_count.load(std::memory_order_relaxed) > 0) {
+	if (entity == nullptr || verify_is_erased_entity(entity) || entity->min_dep_count.load(std::memory_order_relaxed) > 0) {
 		return;
 	}
 	Array<Entity *> *stack = gb_alloc_item(heap_allocator(), Array<Entity *>);
@@ -8528,6 +8529,8 @@ gb_internal void check_parsed_files(Checker *c) {
 		}
 	}
 
+
+	verify_check_post_pass(c);
 
 	TIME_SECTION("type check finish");
 }

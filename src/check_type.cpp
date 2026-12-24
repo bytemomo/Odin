@@ -902,6 +902,8 @@ gb_internal void check_struct_type(CheckerContext *ctx, Type *struct_type, Ast *
 
 	struct_type->Struct.has_errors.store(error_thread_count() != errors_before);
 	wait_signal_set(&struct_type->Struct.fields_wait_signal);
+
+	verify_check_struct_clauses(ctx, node, struct_type);
 }
 gb_internal void check_union_type(CheckerContext *ctx, Type *union_type, Ast *node, Array<Operand> *poly_operands, Type *named_type, Type *original_type_for_poly, GenTypesData *poly_gen_types_to_unlock) {
 	GB_ASSERT(is_type_union(union_type));
@@ -5607,6 +5609,24 @@ gb_internal Type *check_type(CheckerContext *ctx, Ast *e) {
 gb_internal Type *check_type_expr(CheckerContext *ctx, Ast *e, Type *named_type) {
 	Type *type = nullptr;
 	bool ok = check_type_internal(ctx, e, &type, named_type);
+
+	if (ok) {
+		Ast *ref_node = e;
+		if (ref_node != nullptr && ref_node->kind == Ast_DistinctType && verify_get_ast_clauses(ref_node) == nullptr) {
+			ref_node = ref_node->DistinctType.type;
+		} else if (ref_node != nullptr && ref_node->kind == Ast_HelperType && verify_get_ast_clauses(ref_node) == nullptr) {
+			ref_node = ref_node->HelperType.type;
+		}
+		verify_check_attach_type_refinement(ctx, ref_node, type);
+		if (named_type != nullptr) {
+			if (VerifyClauseList *vcl = verify_get_ast_clauses(ref_node)) {
+				verify_set_type_clauses(named_type, vcl);
+				if (named_type->kind == Type_Named && named_type->Named.type_name != nullptr) {
+					verify_set_entity_clauses(named_type->Named.type_name, vcl);
+				}
+			}
+		}
+	}
 
 	if (!ok) {
 		gbString err_str = expr_to_string(e);

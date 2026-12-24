@@ -88,6 +88,11 @@ enum EntityFlag : u64 {
 	EntityFlag_Require = 1ull<<50,
 	EntityFlag_ByPtr   = 1ull<<51, // enforce parameter is passed by pointer
 
+	EntityFlag_VerifySpec  = 1ull<<52,
+	EntityFlag_VerifyProof = 1ull<<53,
+	EntityFlag_VerifyModel = 1ull<<54,
+	EntityFlag_VerifyGhost = 1ull<<55,
+
 	EntityFlag_Overridden    = 1ull<<63,
 };
 

@@ -5263,6 +5263,8 @@ gb_internal void check_binary_expr(CheckerContext *c, Operand *x, Ast *node, Typ
 		break;
 	}
 
+	verify_promote_math_int_binary(c, node, op.kind, x, y);
+
 	convert_to_typed(c, x, y->type);
 	if (x->mode == Addressing_Invalid) {
 		return;
@@ -11188,6 +11190,10 @@ gb_internal void add_type_to_seen_map(CheckerContext *ctx, SeenMap *seen, Operan
 
 gb_internal ExprKind check_basic_directive_expr(CheckerContext *c, Operand *o, Ast *node, Type *type_hint) {
 	ast_node(bd, BasicDirective, node);
+
+	if (verify_check_verify_expr(c, node, o, type_hint)) {
+		return o->mode == Addressing_NoValue ? Expr_Stmt : Expr_Expr;
+	}
 
 	ExprKind kind = Expr_Expr;
 

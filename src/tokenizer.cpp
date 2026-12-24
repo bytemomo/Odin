@@ -56,6 +56,7 @@ TOKEN_KIND(Token__AssignOpEnd, ""), \
 	TOKEN_KIND(Token_Increment, "++"), \
 	TOKEN_KIND(Token_Decrement, "--"), \
 	TOKEN_KIND(Token_ArrowRight,"->"), \
+	TOKEN_KIND(Token_FatArrow,  "=>"), \
 	TOKEN_KIND(Token_Uninit,    "---"), \
 \
 TOKEN_KIND(Token__ComparisonBegin, ""), \
@@ -997,6 +998,9 @@ gb_internal void tokenizer_get_token(Tokenizer *t, Token *token, int repeat=0) {
 			if (t->curr_rune == '=') {
 				advance_to_next_rune(t);
 				token->kind = Token_CmpEq;
+			} else if (t->curr_rune == '>') {
+				advance_to_next_rune(t);
+				token->kind = Token_FatArrow;
 			}
 			break;
 		case '~':

@@ -202,6 +202,9 @@ gb_internal bool lb_type_info_has_tags(Type *t) {
 		return false;
 	}
 	for (isize i = 0; i < count; i++) {
+		if (t->kind == Type_Struct && verify_should_skip_codegen_field(t->Struct.fields[i])) {
+			continue;
+		}
 		if (tags[i].len > 0) {
 			return true;
 		}
@@ -226,6 +229,9 @@ gb_internal u8 lb_type_info_field_flags(Entity *f) {
 gb_internal bool lb_type_info_struct_has_field_flags(Type *t) {
 	GB_ASSERT(t->kind == Type_Struct);
 	for (Entity *f : t->Struct.fields) {
+		if (verify_should_skip_codegen_field(f)) {
+			continue;
+		}
 		if (lb_type_info_field_flags(f) != 0) {
 			return true;
 		}
@@ -1000,7 +1006,13 @@ gb_internal void lb_setup_type_info_data_giant_array(lbModule *m, i64 global_typ
 			}
 
 			isize count = t->Struct.fields.count;
-			if (count > 0) {
+			isize out_count = 0;
+			for (isize source_index = 0; source_index < count; source_index++) {
+				if (!verify_should_skip_codegen_field(t->Struct.fields[source_index])) {
+					out_count += 1;
+				}
+			}
+			if (out_count > 0) {
 				i64 types_offset       = 0;
 				i64 names_offset       = 0;
 				i64 offsets_offset     = 0;
@@ -1010,25 +1022,29 @@ gb_internal void lb_setup_type_info_data_giant_array(lbModule *m, i64 global_typ
 				bool has_field_flags = lb_type_info_struct_has_field_flags(t);
 				bool has_tags        = lb_type_info_has_tags(t);
 
-				lbValue memory_types       = lb_type_info_member_types_offset  (m, count, &types_offset);
-				lbValue memory_names       = lb_type_info_member_names_offset  (m, count, &names_offset);
-				lbValue memory_offsets     = lb_type_info_member_offsets_offset(m, count, &offsets_offset);
+				lbValue memory_types       = lb_type_info_member_types_offset  (m, out_count, &types_offset);
+				lbValue memory_names       = lb_type_info_member_names_offset  (m, out_count, &names_offset);
+				lbValue memory_offsets     = lb_type_info_member_offsets_offset(m, out_count, &offsets_offset);
 				lbValue memory_field_flags = {};
 				lbValue memory_tags        = {};
 				if (has_field_flags) {
-					memory_field_flags = lb_type_info_member_field_flags_offset(m, count, &field_flags_offset);
+					memory_field_flags = lb_type_info_member_field_flags_offset(m, out_count, &field_flags_offset);
 				} else {
-					memory_field_flags = lb_type_info_member_empty_field_flags(m, count);
+					memory_field_flags = lb_type_info_member_empty_field_flags(m, out_count);
 				}
 				if (has_tags) {
-					memory_tags = lb_type_info_member_tags_offset(m, count, &tags_offset);
+					memory_tags = lb_type_info_member_tags_offset(m, out_count, &tags_offset);
 				} else {
-					memory_tags = lb_type_info_member_empty_tags(m, count);
+					memory_tags = lb_type_info_member_empty_tags(m, out_count);
 				}
 
 				type_set_offsets(t); // NOTE(bill): Just incase the offsets have not been set yet
+				isize out_index = 0;
 				for (isize source_index = 0; source_index < count; source_index++) {
 					Entity *f = t->Struct.fields[source_index];
+					if (verify_should_skip_codegen_field(f)) {
+						continue;
+					}
 					i64 foffset = 0;
 					if (!t->Struct.is_raw_union) {
 						GB_ASSERT_MSG(t->Struct.offsets != nullptr, "%s", type_to_string(t));
@@ -1038,26 +1054,27 @@ gb_internal void lb_setup_type_info_data_giant_array(lbModule *m, i64 global_typ
 					GB_ASSERT(f->kind == Entity_Variable && f->flags & EntityFlag_Field);
 
 
-					member_types_values[types_offset+source_index]     = get_type_info_ptr(m, f->type);
-					member_offsets_values[offsets_offset+source_index] = lb_const_int(m, t_uintptr, foffset).value;
+					member_types_values[types_offset+out_index]     = get_type_info_ptr(m, f->type);
+					member_offsets_values[offsets_offset+out_index] = lb_const_int(m, t_uintptr, foffset).value;
 					if (has_field_flags) {
-						member_field_flags_values[field_flags_offset+source_index] = lb_const_int(m, t_u8, lb_type_info_field_flags(f)).value;
+						member_field_flags_values[field_flags_offset+out_index] = lb_const_int(m, t_u8, lb_type_info_field_flags(f)).value;
 					}
 
 					if (f->token.string.len > 0) {
-						member_names_values[names_offset+source_index] = lb_const_string(m, f->token.string).value;
+						member_names_values[names_offset+out_index] = lb_const_string(m, f->token.string).value;
 					}
 
 					if (has_tags) {
 						String tag_string = t->Struct.tags[source_index];
 						if (tag_string.len > 0) {
-							member_tags_values[tags_offset+source_index] = lb_const_string(m, tag_string).value;
+							member_tags_values[tags_offset+out_index] = lb_const_string(m, tag_string).value;
 						}
 					}
 
+					out_index += 1;
 				}
 
-				lbValue cv = lb_const_int(m, t_i32, count);
+				lbValue cv = lb_const_int(m, t_i32, out_count);
 				vals[0] = memory_types.value;
 				vals[1] = memory_names.value;
 				vals[2] = memory_offsets.value;

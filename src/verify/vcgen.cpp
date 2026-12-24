@@ -1,0 +1,1257 @@
+#include "vcgen.hpp"
+
+#include <algorithm>
+#include <stdint.h>
+#include <stdio.h>
+#include <string>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
+
+namespace odin_verify {
+namespace vir {
+namespace vcgen_impl {
+
+typedef std::unordered_map<std::string, ExprPtr> VarEnv;
+
+static const Type &unwrap_ref(const Type &t) {
+	const Type *cur = &t;
+	while (cur->kind == TY_REF && cur->elem) {
+		cur = cur->elem.get();
+	}
+	return *cur;
+}
+
+static bool is_lit_true(const ExprPtr &e) {
+	return e && e->kind == EX_BOOL_LIT && e->bool_val;
+}
+
+static bool is_lit_false(const ExprPtr &e) {
+	return e && e->kind == EX_BOOL_LIT && !e->bool_val;
+}
+
+static bool str_vec_contains(const std::vector<std::string> &v, const std::string &s) {
+	for (size_t i = 0; i < v.size(); i++) {
+		if (v[i] == s) return true;
+	}
+	return false;
+}
+
+static ExprPtr subst_expr_rec(
+	const ExprPtr &e,
+	const VarEnv &var_env,
+	const VarEnv &old_env,
+	const std::unordered_set<std::string> &bound
+) {
+	if (!e) return nullptr;
+
+	switch (e->kind) {
+	case EX_VAR: {
+		if (bound.count(e->name) > 0) {
+			return e;
+		}
+		VarEnv::const_iterator it = var_env.find(e->name);
+		if (it != var_env.end() && it->second) {
+			return it->second;
+		}
+		return e;
+	}
+	case EX_OLD: {
+		if (e->args.size() == 1) {
+			return subst_expr_rec(e->args[0], old_env, old_env, bound);
+		}
+		return e;
+	}
+	case EX_FORALL:
+	case EX_EXISTS: {
+		ExprPtr ne = std::make_shared<Expr>(*e);
+		if (e->is_range_quant && e->args.size() >= 3) {
+			ne->args[0] = subst_expr_rec(e->args[0], var_env, old_env, bound);
+			ne->args[1] = subst_expr_rec(e->args[1], var_env, old_env, bound);
+			std::unordered_set<std::string> inner_bound = bound;
+			inner_bound.insert(e->binder);
+			ne->args[2] = subst_expr_rec(e->args[2], var_env, old_env, inner_bound);
+		} else if (!e->args.empty()) {
+			std::unordered_set<std::string> inner_bound = bound;
+			inner_bound.insert(e->binder);
+			for (size_t i = 0; i < e->args.size(); i++) {
+				ne->args[i] = subst_expr_rec(e->args[i], var_env, old_env, inner_bound);
+			}
+		}
+		return ne;
+	}
+	case EX_BOOL_LIT:
+	case EX_BV_LIT:
+	case EX_INT_LIT:
+	case EX_ANY:
+	case EX_LEN_CONST:
+		return e;
+	case EX_UNARY:
+	case EX_BINARY:
+	case EX_ITE:
+	case EX_CAST:
+	case EX_MATH_INT:
+	case EX_STRUCT_MK:
+	case EX_STRUCT_GET:
+	case EX_STRUCT_SET:
+	case EX_SLICE_LEN:
+	case EX_SLICE_GET:
+	case EX_SLICE_SET:
+	case EX_SLICE_SUB:
+	case EX_SLICE_MK:
+	case EX_SLICE_CAP:
+	case EX_BITSET_IN:
+	case EX_SPEC_CALL:
+	case EX_NO_OVERFLOW:
+	case EX_UNION_MK:
+	case EX_UNION_TAG:
+	case EX_UNION_GET: {
+		if (e->args.empty()) return e;
+		ExprPtr ne = std::make_shared<Expr>(*e);
+		for (size_t i = 0; i < e->args.size(); i++) {
+			ne->args[i] = subst_expr_rec(e->args[i], var_env, old_env, bound);
+		}
+		return ne;
+	}
+	}
+	return e;
+}
+
+static ExprPtr subst_expr(const ExprPtr &e, const VarEnv &var_env, const VarEnv &old_env) {
+	std::unordered_set<std::string> empty_bound;
+	return subst_expr_rec(e, var_env, old_env, empty_bound);
+}
+
+static ExprPtr conjoin_all(const std::vector<ExprPtr> &items) {
+	ExprPtr acc = nullptr;
+	for (size_t i = 0; i < items.size(); i++) {
+		if (!items[i] || is_lit_true(items[i])) continue;
+		if (is_lit_false(items[i])) return items[i];
+		if (!acc) {
+			acc = items[i];
+		} else {
+			acc = make_binary(BOP_AND, acc, items[i], Type::make_bool());
+		}
+	}
+	return acc ? acc : make_bool(true);
+}
+
+static ExprPtr disjoin_all(const std::vector<ExprPtr> &items) {
+	ExprPtr acc = nullptr;
+	for (size_t i = 0; i < items.size(); i++) {
+		if (!items[i] || is_lit_false(items[i])) continue;
+		if (is_lit_true(items[i])) return items[i];
+		if (!acc) {
+			acc = items[i];
+		} else {
+			acc = make_binary(BOP_OR, acc, items[i], Type::make_bool());
+		}
+	}
+	return acc ? acc : make_bool(false);
+}
+
+static ExprPtr make_ge_zero(const ExprPtr &e, const SourcePos &pos) {
+	if (!e) return make_bool(true, pos);
+	const Type &t = unwrap_ref(e->type);
+	if (t.kind == TY_MATH_INT) {
+		return make_binary(BOP_INT_GE, e, make_int_lit("0", pos), Type::make_bool(), false, pos);
+	}
+	if (t.kind == TY_BV || t.kind == TY_ENUM) {
+		if (!t.is_signed) {
+			return make_bool(true, pos);
+		}
+		uint32_t w = t.bv_width > 0 ? t.bv_width : 64;
+		return make_binary(BOP_SGE, e, make_bv(0, 0, w, true, pos), Type::make_bool(), false, pos);
+	}
+	return make_bool(true, pos);
+}
+
+static ExprPtr make_strictly_less(const ExprPtr &a, const ExprPtr &b, const SourcePos &pos) {
+	if (!a || !b) return make_bool(true, pos);
+	const Type &t = unwrap_ref(a->type);
+	if (t.kind == TY_MATH_INT) {
+		return make_binary(BOP_INT_LT, a, b, Type::make_bool(), false, pos);
+	}
+	if (t.kind == TY_BV || t.kind == TY_ENUM) {
+		BinaryOp op = t.is_signed ? BOP_SLT : BOP_ULT;
+		return make_binary(op, a, b, Type::make_bool(), false, pos);
+	}
+	return make_binary(BOP_INT_LT, a, b, Type::make_bool(), false, pos);
+}
+
+static void collect_assigned_vars_stmt(
+	const Program &prog,
+	const StmtPtr &s,
+	std::unordered_map<std::string, Type> *out_types
+);
+
+static void collect_assigned_vars_list(
+	const Program &prog,
+	const std::vector<StmtPtr> &stmts,
+	std::unordered_map<std::string, Type> *out_types
+) {
+	for (size_t i = 0; i < stmts.size(); i++) {
+		collect_assigned_vars_stmt(prog, stmts[i], out_types);
+	}
+}
+
+static void collect_assigned_vars_stmt(
+	const Program &prog,
+	const StmtPtr &s,
+	std::unordered_map<std::string, Type> *out_types
+) {
+	if (!s) return;
+	switch (s->kind) {
+	case ST_ASSIGN:
+		if (!s->target_var.empty()) {
+			Type t = s->target_type;
+			if (t.kind == TY_UNIT && s->expr) {
+				t = s->expr->type;
+			}
+			if (out_types->find(s->target_var) == out_types->end() || (*out_types)[s->target_var].kind == TY_UNIT) {
+				(*out_types)[s->target_var] = t;
+			}
+		}
+		break;
+	case ST_HAVOC:
+	case ST_SORT:
+		if (!s->target_var.empty()) {
+			if (out_types->find(s->target_var) == out_types->end() || (*out_types)[s->target_var].kind == TY_UNIT) {
+				(*out_types)[s->target_var] = s->target_type;
+			}
+		}
+		break;
+	case ST_CALL: {
+		const Func *callee = prog.find_func(s->callee);
+		for (size_t i = 0; i < s->call_rets.size(); i++) {
+			if (s->call_rets[i].empty()) continue;
+			Type rt = Type::make_unit();
+			if (callee && i < callee->returns.size()) {
+				rt = callee->returns[i].type;
+			} else if (s->call_rets.size() == 1 && s->target_type.kind != TY_UNIT) {
+				rt = s->target_type;
+			}
+			if (out_types->find(s->call_rets[i]) == out_types->end() || (*out_types)[s->call_rets[i]].kind == TY_UNIT) {
+				(*out_types)[s->call_rets[i]] = rt;
+			}
+		}
+		if (callee) {
+			for (size_t i = 0; i < callee->params.size() && i < s->call_args.size(); i++) {
+				const Param &cp = callee->params[i];
+				bool is_mut = cp.is_mut_ref ||
+					str_vec_contains(callee->modifies, cp.name) ||
+					str_vec_contains(callee->grows, cp.name);
+				if (is_mut && s->call_args[i] && s->call_args[i]->kind == EX_VAR && !s->call_args[i]->name.empty()) {
+					const std::string &av = s->call_args[i]->name;
+					if (out_types->find(av) == out_types->end() || (*out_types)[av].kind == TY_UNIT) {
+						(*out_types)[av] = cp.type;
+					}
+				}
+			}
+		}
+		for (size_t i = 0; i < s->modified_vars.size(); i++) {
+			if (!s->modified_vars[i].empty() && out_types->find(s->modified_vars[i]) == out_types->end()) {
+				(*out_types)[s->modified_vars[i]] = Type::make_unit();
+			}
+		}
+		break;
+	}
+	case ST_SEQ:
+		collect_assigned_vars_list(prog, s->body, out_types);
+		break;
+	case ST_BRANCH:
+	case ST_NONDET_BRANCH:
+	case ST_OOM_CHECK:
+		collect_assigned_vars_list(prog, s->body, out_types);
+		collect_assigned_vars_list(prog, s->else_body, out_types);
+		break;
+	case ST_LOOP:
+		for (size_t i = 0; i < s->modified_vars.size(); i++) {
+			if (!s->modified_vars[i].empty() && out_types->find(s->modified_vars[i]) == out_types->end()) {
+				(*out_types)[s->modified_vars[i]] = Type::make_unit();
+			}
+		}
+		collect_assigned_vars_list(prog, s->body, out_types);
+		collect_assigned_vars_list(prog, s->else_body, out_types);
+		break;
+	case ST_ASSUME:
+	case ST_ASSERT:
+	case ST_RETURN:
+		break;
+	}
+}
+
+struct SymState {
+	VarEnv var_env;
+	std::unordered_map<std::string, Type> var_types;
+	std::vector<ExprPtr> path_conds;
+	std::vector<ExprPtr> local_assumes;
+	bool returned;
+	bool broken;
+	bool continued;
+
+	SymState() : returned(false), broken(false), continued(false) {}
+
+	bool is_exited() const {
+		return returned || broken || continued;
+	}
+
+	void add_assume(const ExprPtr &e) {
+		if (!e || is_lit_true(e)) return;
+		path_conds.push_back(e);
+		local_assumes.push_back(e);
+	}
+};
+
+struct VcGenerator {
+	const Program &prog;
+	const Func &fn;
+	std::vector<VC> *out;
+	std::vector<std::pair<std::string, Type>> declared_vars;
+	std::unordered_set<std::string> declared_names;
+	VarEnv old_env;
+	uint64_t fresh_counter;
+
+	VcGenerator(const Program &p, const Func &f, std::vector<VC> *o)
+		: prog(p), fn(f), out(o), fresh_counter(0) {}
+
+	std::string proc_display_name() const {
+		return fn.qualified_name.empty() ? fn.name : fn.qualified_name;
+	}
+
+	void declare_var(const std::string &name, const Type &t) {
+		if (name.empty()) return;
+		if (declared_names.insert(name).second) {
+			declared_vars.push_back(std::make_pair(name, t));
+		}
+	}
+
+	ExprPtr make_fresh_var(const std::string &base, const char *tag, const Type &t, const SourcePos &pos = SourcePos()) {
+		uint64_t id = ++fresh_counter;
+		char buf[64];
+		snprintf(buf, sizeof(buf), "#%s%llu", tag, (unsigned long long)id);
+		std::string name = (base.empty() ? std::string("v") : base) + std::string(buf);
+		declare_var(name, t);
+		return make_var(name, t, pos);
+	}
+
+	void emit_vc(const Obligation &ob_in, const ExprPtr &goal, const SymState &st) {
+		if (!goal || is_lit_true(goal)) {
+			return;
+		}
+		VC vc;
+		vc.obligation = ob_in;
+		if (vc.obligation.proc_name.empty()) {
+			vc.obligation.proc_name = proc_display_name();
+		}
+		if (vc.obligation.pos.file.empty()) {
+			vc.obligation.pos = fn.pos;
+		}
+		if (vc.obligation.label.empty()) {
+			vc.obligation.label = expr_to_string(goal);
+		}
+		vc.env = declared_vars;
+		vc.assumptions = st.path_conds;
+		vc.goal = goal;
+		out->push_back(std::move(vc));
+	}
+
+	void collect_struct_invariants(
+		const ExprPtr &val,
+		const Type &t_in,
+		const VarEnv &base_env,
+		std::vector<ExprPtr> *out,
+		int depth
+	) {
+		if (!val || !out || depth > 3) return;
+		const Type &t = unwrap_ref(t_in);
+		if (t.kind != TY_STRUCT) return;
+		const StructDef *sd = prog.find_struct(t.name);
+		if (!sd) return;
+		std::string binder = sd->binder.empty() ? std::string("it") : sd->binder;
+		for (size_t i = 0; i < sd->invariants.size(); i++) {
+			if (!sd->invariants[i]) continue;
+			VarEnv inv_env = base_env;
+			inv_env[binder] = val;
+			if (binder != "it") inv_env["it"] = val;
+			out->push_back(subst_expr(sd->invariants[i], inv_env, old_env));
+		}
+		for (size_t i = 0; i < sd->fields.size(); i++) {
+			const FieldDef &fd = sd->fields[i];
+			ExprPtr fval = make_struct_get(val, fd.name, fd.type);
+			if (fd.refinement) {
+				VarEnv fenv = base_env;
+				fenv["it"] = fval;
+				if (!fd.name.empty()) fenv[fd.name] = fval;
+				out->push_back(subst_expr(fd.refinement, fenv, old_env));
+			}
+			if (unwrap_ref(fd.type).kind == TY_STRUCT) {
+				collect_struct_invariants(fval, fd.type, base_env, out, depth + 1);
+			}
+		}
+	}
+
+	void assume_slice_elem_invariants(SymState *st, const ExprPtr &val, const Type &elem_t, int depth) {
+		if (!val || depth > 2) return;
+		if (unwrap_ref(elem_t).kind != TY_STRUCT) return;
+		std::string qname = "__ei_" + std::to_string(++fresh_counter);
+		ExprPtr qvar = make_var(qname, Type::make_bv(64, true));
+		ExprPtr elem_val = make_slice_get(val, qvar, elem_t);
+		std::vector<ExprPtr> elem_invs;
+		collect_struct_invariants(elem_val, elem_t, st->var_env, &elem_invs, 0);
+		if (elem_invs.empty()) return;
+		ExprPtr body = conjoin_all(elem_invs);
+		ExprPtr q = std::make_shared<Expr>();
+		q->kind = EX_FORALL;
+		q->type = Type::make_bool();
+		q->binder = qname;
+		q->binder_type = Type::make_bv(64, true);
+		q->is_range_quant = true;
+		q->range_inclusive = false;
+		q->args.push_back(make_bv(0, 0, 64, true));
+		q->args.push_back(make_slice_len(val));
+		q->args.push_back(body);
+		st->add_assume(q);
+	}
+
+	void assume_type_invariants(SymState *st, const ExprPtr &val, const Type &t_in, int depth) {
+		if (!val || depth > 4) return;
+		const Type &t = unwrap_ref(t_in);
+		switch (t.kind) {
+		case TY_ENUM: {
+			const EnumDef *ed = prog.find_enum(t.name);
+			if (ed && !ed->variants.empty()) {
+				std::vector<ExprPtr> choices;
+				uint32_t w = ed->bv_width > 0 ? ed->bv_width : (t.bv_width > 0 ? t.bv_width : 64);
+				for (size_t i = 0; i < ed->variants.size(); i++) {
+					ExprPtr lit = make_bv(0, (uint64_t)ed->variants[i].value, w, ed->is_signed);
+					choices.push_back(make_binary(BOP_EQ, val, lit, Type::make_bool()));
+				}
+				st->add_assume(disjoin_all(choices));
+			}
+			break;
+		}
+		case TY_SLICE: {
+			ExprPtr zero = make_bv(0, 0, 64, true);
+			st->add_assume(make_binary(BOP_SGE, make_slice_len(val), zero, Type::make_bool()));
+			if (t.elem) {
+				assume_slice_elem_invariants(st, val, *t.elem, depth + 1);
+			}
+			break;
+		}
+		case TY_DYN_ARRAY: {
+			ExprPtr zero = make_bv(0, 0, 64, true);
+			ExprPtr len_e = make_slice_len(val);
+			ExprPtr cap_e = make_slice_cap(val);
+			st->add_assume(make_binary(BOP_SGE, len_e, zero, Type::make_bool()));
+			st->add_assume(make_binary(BOP_SGE, cap_e, len_e, Type::make_bool()));
+			if (t.elem) {
+				assume_slice_elem_invariants(st, val, *t.elem, depth + 1);
+			}
+			break;
+		}
+		case TY_STRUCT: {
+			const StructDef *sd = prog.find_struct(t.name);
+			if (sd) {
+				std::string binder = sd->binder.empty() ? std::string("it") : sd->binder;
+				for (size_t i = 0; i < sd->invariants.size(); i++) {
+					if (!sd->invariants[i]) continue;
+					VarEnv inv_env = st->var_env;
+					inv_env[binder] = val;
+					if (binder != "it") inv_env["it"] = val;
+					st->add_assume(subst_expr(sd->invariants[i], inv_env, old_env));
+				}
+				for (size_t i = 0; i < sd->fields.size(); i++) {
+					const FieldDef &fd = sd->fields[i];
+					ExprPtr fval = make_struct_get(val, fd.name, fd.type);
+					if (fd.refinement) {
+						VarEnv fenv = st->var_env;
+						fenv["it"] = fval;
+						if (!fd.name.empty()) fenv[fd.name] = fval;
+						st->add_assume(subst_expr(fd.refinement, fenv, old_env));
+					}
+					const Type &ft = unwrap_ref(fd.type);
+					if (ft.kind == TY_STRUCT || ft.kind == TY_ENUM || ft.kind == TY_SLICE ||
+					    ft.kind == TY_DYN_ARRAY || ft.kind == TY_UNION) {
+						assume_type_invariants(st, fval, ft, depth + 1);
+					}
+				}
+			}
+			break;
+		}
+		case TY_UNION: {
+			const UnionDef *ud = prog.find_union(t.name);
+			if (ud && !ud->variants.empty()) {
+				ExprPtr tag = std::make_shared<Expr>();
+				tag->kind = EX_UNION_TAG;
+				tag->type = Type::make_bv(32, false);
+				tag->args.push_back(val);
+				ExprPtr lim = make_bv(0, (uint64_t)ud->variants.size(), 32, false);
+				st->add_assume(make_binary(BOP_ULT, tag, lim, Type::make_bool()));
+			}
+			break;
+		}
+		case TY_BOOL:
+		case TY_BV:
+		case TY_MATH_INT:
+		case TY_FIXED_ARRAY:
+		case TY_BIT_SET:
+		case TY_REF:
+		case TY_UNIT:
+			break;
+		}
+	}
+
+	void assert_struct_invariants(
+		const SymState &st,
+		const ExprPtr &val,
+		const Type &t_in,
+		const SourcePos &pos,
+		const std::string &label_prefix,
+		int depth
+	) {
+		if (!val || depth > 4) return;
+		const Type &t = unwrap_ref(t_in);
+		if (t.kind != TY_STRUCT) return;
+		const StructDef *sd = prog.find_struct(t.name);
+		if (!sd) return;
+
+		std::string binder = sd->binder.empty() ? std::string("it") : sd->binder;
+		for (size_t i = 0; i < sd->invariants.size(); i++) {
+			if (!sd->invariants[i]) continue;
+			VarEnv inv_env = st.var_env;
+			inv_env[binder] = val;
+			if (binder != "it") inv_env["it"] = val;
+			ExprPtr goal = subst_expr(sd->invariants[i], inv_env, old_env);
+			Obligation ob;
+			ob.kind = OB_STRUCT_INV;
+			ob.proc_name = proc_display_name();
+			ob.pos = pos.file.empty() ? fn.pos : pos;
+			ob.label = label_prefix + " struct invariant " + expr_to_string(sd->invariants[i]);
+			emit_vc(ob, goal, st);
+		}
+		for (size_t i = 0; i < sd->fields.size(); i++) {
+			const FieldDef &fd = sd->fields[i];
+			ExprPtr fval = make_struct_get(val, fd.name, fd.type, pos);
+			if (fd.refinement) {
+				VarEnv fenv = st.var_env;
+				fenv["it"] = fval;
+				if (!fd.name.empty()) fenv[fd.name] = fval;
+				ExprPtr goal = subst_expr(fd.refinement, fenv, old_env);
+				Obligation ob;
+				ob.kind = OB_TYPE_REFINE;
+				ob.proc_name = proc_display_name();
+				ob.pos = pos.file.empty() ? fn.pos : pos;
+				ob.label = label_prefix + "." + fd.name + " refinement " + expr_to_string(fd.refinement);
+				emit_vc(ob, goal, st);
+			}
+			if (unwrap_ref(fd.type).kind == TY_STRUCT) {
+				assert_struct_invariants(st, fval, fd.type, pos, label_prefix + "." + fd.name, depth + 1);
+			}
+		}
+	}
+
+	void check_postconditions(const SymState &st, const SourcePos &pos, const ExprPtr &ret_expr_fallback) {
+		SourcePos eff_pos = pos.file.empty() ? fn.pos : pos;
+		for (size_t i = 0; i < fn.postconditions.size(); i++) {
+			if (!fn.postconditions[i]) continue;
+			ExprPtr goal = subst_expr(fn.postconditions[i], st.var_env, old_env);
+			Obligation ob;
+			ob.kind = OB_POST;
+			ob.proc_name = proc_display_name();
+			ob.pos = eff_pos;
+			ob.label = "postcondition " + expr_to_string(fn.postconditions[i]);
+			emit_vc(ob, goal, st);
+		}
+
+		for (size_t i = 0; i < fn.grows.size(); i++) {
+			const std::string &gname = fn.grows[i];
+			VarEnv::const_iterator bi = old_env.find(gname);
+			VarEnv::const_iterator ai = st.var_env.find(gname);
+			if (bi == old_env.end() || ai == st.var_env.end() || !bi->second || !ai->second) continue;
+			const Type &gt = unwrap_ref(ai->second->type);
+			if (gt.kind == TY_SLICE || gt.kind == TY_DYN_ARRAY || gt.kind == TY_FIXED_ARRAY) {
+				ExprPtr len_before = make_slice_len(bi->second, eff_pos);
+				ExprPtr len_after = make_slice_len(ai->second, eff_pos);
+				ExprPtr goal = make_binary(BOP_SGE, len_after, len_before, Type::make_bool(), false, eff_pos);
+				Obligation ob;
+				ob.kind = OB_POST;
+				ob.proc_name = proc_display_name();
+				ob.pos = eff_pos;
+				ob.label = "grows " + gname + ": len(" + gname + ") >= len(#old(" + gname + "))";
+				emit_vc(ob, goal, st);
+			}
+		}
+
+		for (size_t i = 0; i < fn.params.size(); i++) {
+			const Param &p = fn.params[i];
+			bool is_mut = p.is_mut_ref ||
+				str_vec_contains(fn.modifies, p.name) ||
+				str_vec_contains(fn.grows, p.name);
+			if (!is_mut || p.name.empty()) continue;
+			VarEnv::const_iterator pit = st.var_env.find(p.name);
+			if (pit == st.var_env.end() || !pit->second) continue;
+			ExprPtr pval = pit->second;
+			if (p.refinement) {
+				VarEnv penv = st.var_env;
+				penv["it"] = pval;
+				penv[p.name] = pval;
+				ExprPtr goal = subst_expr(p.refinement, penv, old_env);
+				Obligation ob;
+				ob.kind = OB_TYPE_REFINE;
+				ob.proc_name = proc_display_name();
+				ob.pos = eff_pos;
+				ob.label = "mut param " + p.name + " refinement on exit";
+				emit_vc(ob, goal, st);
+			}
+			assert_struct_invariants(st, pval, p.type, eff_pos, "mut param " + p.name, 0);
+		}
+
+		for (size_t i = 0; i < fn.returns.size(); i++) {
+			const Param &ret = fn.returns[i];
+			ExprPtr rval = nullptr;
+			if (!ret.name.empty()) {
+				VarEnv::const_iterator it = st.var_env.find(ret.name);
+				if (it != st.var_env.end()) {
+					rval = it->second;
+				}
+			}
+			if (!rval && i == 0 && ret_expr_fallback) {
+				rval = ret_expr_fallback;
+			}
+			if (!rval) continue;
+
+			std::string rlabel = ret.name.empty() ? std::string("return") : ("return " + ret.name);
+			if (ret.refinement) {
+				VarEnv renv = st.var_env;
+				renv["it"] = rval;
+				if (!ret.name.empty()) renv[ret.name] = rval;
+				ExprPtr goal = subst_expr(ret.refinement, renv, old_env);
+				Obligation ob;
+				ob.kind = OB_TYPE_REFINE;
+				ob.proc_name = proc_display_name();
+				ob.pos = eff_pos;
+				ob.label = rlabel + " refinement " + expr_to_string(ret.refinement);
+				emit_vc(ob, goal, st);
+			}
+			assert_struct_invariants(st, rval, ret.type, eff_pos, rlabel, 0);
+		}
+	}
+
+	Type resolve_var_type(const SymState &st, const std::string &name, const Type &hint) const {
+		if (hint.kind != TY_UNIT) return hint;
+		std::unordered_map<std::string, Type>::const_iterator tit = st.var_types.find(name);
+		if (tit != st.var_types.end() && tit->second.kind != TY_UNIT) {
+			return tit->second;
+		}
+		VarEnv::const_iterator vit = st.var_env.find(name);
+		if (vit != st.var_env.end() && vit->second && vit->second->type.kind != TY_UNIT) {
+			return vit->second->type;
+		}
+		return Type::make_bv(64, false);
+	}
+
+	ExprPtr havoc_var(SymState *st, const std::string &name, const Type &hint, const char *tag, const SourcePos &pos) {
+		Type t = resolve_var_type(*st, name, hint);
+		ExprPtr fv = make_fresh_var(name, tag, t, pos);
+		st->var_env[name] = fv;
+		st->var_types[name] = t;
+		assume_type_invariants(st, fv, t, 0);
+		return fv;
+	}
+
+	void exec_branch(SymState *st, const ExprPtr &cond, const std::vector<StmtPtr> &then_body, const std::vector<StmtPtr> &else_body, const SourcePos &pos) {
+		if (!cond) {
+			exec_seq(st, then_body);
+			return;
+		}
+		if (is_lit_true(cond)) {
+			exec_seq(st, then_body);
+			return;
+		}
+		if (is_lit_false(cond)) {
+			exec_seq(st, else_body);
+			return;
+		}
+
+		SymState then_st = *st;
+		then_st.local_assumes.clear();
+		then_st.path_conds.push_back(cond);
+		exec_seq(&then_st, then_body);
+
+		SymState else_st = *st;
+		else_st.local_assumes.clear();
+		ExprPtr not_cond = make_unary(UOP_NOT, cond, Type::make_bool(), pos);
+		else_st.path_conds.push_back(not_cond);
+		exec_seq(&else_st, else_body);
+
+		if (then_st.is_exited() && else_st.is_exited()) {
+			st->returned = then_st.returned && else_st.returned;
+			st->broken = then_st.broken || else_st.broken;
+			st->continued = then_st.continued || else_st.continued;
+			if (!st->is_exited()) {
+				st->returned = true;
+			}
+			return;
+		}
+		if (then_st.is_exited() && !else_st.is_exited()) {
+			st->var_env = std::move(else_st.var_env);
+			st->var_types = std::move(else_st.var_types);
+			st->add_assume(not_cond);
+			for (size_t i = 0; i < else_st.local_assumes.size(); i++) {
+				st->add_assume(else_st.local_assumes[i]);
+			}
+			return;
+		}
+		if (!then_st.is_exited() && else_st.is_exited()) {
+			st->var_env = std::move(then_st.var_env);
+			st->var_types = std::move(then_st.var_types);
+			st->add_assume(cond);
+			for (size_t i = 0; i < then_st.local_assumes.size(); i++) {
+				st->add_assume(then_st.local_assumes[i]);
+			}
+			return;
+		}
+
+		if (!then_st.local_assumes.empty()) {
+			ExprPtr tc = conjoin_all(then_st.local_assumes);
+			if (!is_lit_true(tc)) {
+				st->add_assume(make_binary(BOP_IMPLIES, cond, tc, Type::make_bool(), false, pos));
+			}
+		}
+		if (!else_st.local_assumes.empty()) {
+			ExprPtr ec = conjoin_all(else_st.local_assumes);
+			if (!is_lit_true(ec)) {
+				st->add_assume(make_binary(BOP_IMPLIES, not_cond, ec, Type::make_bool(), false, pos));
+			}
+		}
+
+		for (std::unordered_map<std::string, Type>::const_iterator it = then_st.var_types.begin(); it != then_st.var_types.end(); ++it) {
+			st->var_types[it->first] = it->second;
+		}
+		for (std::unordered_map<std::string, Type>::const_iterator it = else_st.var_types.begin(); it != else_st.var_types.end(); ++it) {
+			if (st->var_types.find(it->first) == st->var_types.end() || st->var_types[it->first].kind == TY_UNIT) {
+				st->var_types[it->first] = it->second;
+			}
+		}
+
+		std::unordered_set<std::string> key_set;
+		for (VarEnv::const_iterator it = then_st.var_env.begin(); it != then_st.var_env.end(); ++it) {
+			key_set.insert(it->first);
+		}
+		for (VarEnv::const_iterator it = else_st.var_env.begin(); it != else_st.var_env.end(); ++it) {
+			key_set.insert(it->first);
+		}
+		std::vector<std::string> keys(key_set.begin(), key_set.end());
+		std::sort(keys.begin(), keys.end());
+
+		for (size_t i = 0; i < keys.size(); i++) {
+			const std::string &k = keys[i];
+			VarEnv::const_iterator ti = then_st.var_env.find(k);
+			VarEnv::const_iterator ei = else_st.var_env.find(k);
+			bool has_t = (ti != then_st.var_env.end() && ti->second != nullptr);
+			bool has_e = (ei != else_st.var_env.end() && ei->second != nullptr);
+			if (has_t && has_e) {
+				bool same = (ti->second.get() == ei->second.get()) ||
+					(ti->second->kind == EX_VAR && ei->second->kind == EX_VAR && ti->second->name == ei->second->name);
+				if (same || ti->second->type.kind == TY_UNIT) {
+					st->var_env[k] = ti->second;
+				} else {
+					Type mt = resolve_var_type(*st, k, ti->second->type);
+					ExprPtr mvar = make_fresh_var(k, "m", mt, pos);
+					ExprPtr ite = make_ite(cond, ti->second, ei->second, pos);
+					st->add_assume(make_binary(BOP_EQ, mvar, ite, Type::make_bool(), false, pos));
+					st->var_env[k] = mvar;
+				}
+			} else if (has_t) {
+				st->var_env[k] = ti->second;
+			} else if (has_e) {
+				st->var_env[k] = ei->second;
+			}
+		}
+	}
+
+	void exec_loop(SymState *st, const StmtPtr &s) {
+		SourcePos eff_pos = s->pos.file.empty() ? fn.pos : s->pos;
+
+		for (size_t i = 0; i < s->invariants.size(); i++) {
+			if (!s->invariants[i]) continue;
+			ExprPtr goal = subst_expr(s->invariants[i], st->var_env, old_env);
+			Obligation ob;
+			ob.kind = OB_LOOP_INV_INIT;
+			ob.proc_name = proc_display_name();
+			ob.pos = eff_pos;
+			ob.label = "loop invariant on entry: " + expr_to_string(s->invariants[i]);
+			emit_vc(ob, goal, *st);
+		}
+
+		std::unordered_map<std::string, Type> mod_types;
+		collect_assigned_vars_list(prog, s->body, &mod_types);
+		for (size_t i = 0; i < s->modified_vars.size(); i++) {
+			const std::string &mv = s->modified_vars[i];
+			if (mv.empty()) continue;
+			std::unordered_map<std::string, Type>::iterator it = mod_types.find(mv);
+			if (it == mod_types.end() || it->second.kind == TY_UNIT) {
+				Type rt = resolve_var_type(*st, mv, Type::make_unit());
+				if (it == mod_types.end() || rt.kind != TY_UNIT) {
+					mod_types[mv] = rt;
+				}
+			}
+		}
+
+		std::vector<std::string> mod_vars;
+		mod_vars.reserve(mod_types.size());
+		for (std::unordered_map<std::string, Type>::const_iterator it = mod_types.begin(); it != mod_types.end(); ++it) {
+			mod_vars.push_back(it->first);
+		}
+		std::sort(mod_vars.begin(), mod_vars.end());
+
+		SymState step_st = *st;
+		step_st.local_assumes.clear();
+		step_st.returned = false;
+		step_st.broken = false;
+		step_st.continued = false;
+
+		for (size_t i = 0; i < mod_vars.size(); i++) {
+			const std::string &mv = mod_vars[i];
+			havoc_var(&step_st, mv, mod_types[mv], "loop_", eff_pos);
+		}
+
+		for (size_t i = 0; i < s->invariants.size(); i++) {
+			if (!s->invariants[i]) continue;
+			step_st.add_assume(subst_expr(s->invariants[i], step_st.var_env, old_env));
+		}
+
+		ExprPtr cond_step = s->expr ? subst_expr(s->expr, step_st.var_env, old_env) : make_bool(true, eff_pos);
+		if (!is_lit_false(cond_step)) {
+			step_st.add_assume(cond_step);
+
+			std::vector<ExprPtr> dec_before;
+			dec_before.reserve(s->decreases.size());
+			for (size_t i = 0; i < s->decreases.size(); i++) {
+				ExprPtr db = subst_expr(s->decreases[i], step_st.var_env, old_env);
+				dec_before.push_back(db);
+				if (db) {
+					Obligation ob;
+					ob.kind = OB_DECREASES;
+					ob.proc_name = proc_display_name();
+					ob.pos = eff_pos;
+					ob.label = "loop decreases non-negative: " + expr_to_string(s->decreases[i]);
+					emit_vc(ob, make_ge_zero(db, eff_pos), step_st);
+				}
+			}
+
+			exec_seq(&step_st, s->body);
+
+			if (!step_st.returned && !step_st.broken) {
+				for (size_t i = 0; i < s->invariants.size(); i++) {
+					if (!s->invariants[i]) continue;
+					ExprPtr goal = subst_expr(s->invariants[i], step_st.var_env, old_env);
+					Obligation ob;
+					ob.kind = OB_LOOP_INV_STEP;
+					ob.proc_name = proc_display_name();
+					ob.pos = eff_pos;
+					ob.label = "loop invariant preserved: " + expr_to_string(s->invariants[i]);
+					emit_vc(ob, goal, step_st);
+				}
+
+				if (!s->decreases.empty()) {
+					std::vector<ExprPtr> dec_after;
+					dec_after.reserve(s->decreases.size());
+					for (size_t i = 0; i < s->decreases.size(); i++) {
+						dec_after.push_back(subst_expr(s->decreases[i], step_st.var_env, old_env));
+					}
+
+					ExprPtr lex_dec = make_bool(false, eff_pos);
+					for (size_t idx = s->decreases.size(); idx > 0; idx--) {
+						size_t i = idx - 1;
+						ExprPtr lt_i = make_strictly_less(dec_after[i], dec_before[i], eff_pos);
+						ExprPtr ge0_i = make_ge_zero(dec_after[i], eff_pos);
+						ExprPtr step_i = is_lit_true(ge0_i)
+							? lt_i
+							: make_binary(BOP_AND, lt_i, ge0_i, Type::make_bool(), false, eff_pos);
+						if (is_lit_false(lex_dec)) {
+							lex_dec = step_i;
+						} else {
+							ExprPtr eq_i = make_binary(BOP_EQ, dec_after[i], dec_before[i], Type::make_bool(), false, eff_pos);
+							ExprPtr eq_and_rest = make_binary(BOP_AND, eq_i, lex_dec, Type::make_bool(), false, eff_pos);
+							lex_dec = make_binary(BOP_OR, step_i, eq_and_rest, Type::make_bool(), false, eff_pos);
+						}
+					}
+
+					ExprPtr dec_goal = lex_dec;
+					if (!s->break_var.empty()) {
+						VarEnv::const_iterator bit = step_st.var_env.find(s->break_var);
+						if (bit != step_st.var_env.end() && bit->second) {
+							ExprPtr not_broken = make_unary(UOP_NOT, bit->second, Type::make_bool(), eff_pos);
+							dec_goal = make_binary(BOP_IMPLIES, not_broken, lex_dec, Type::make_bool(), false, eff_pos);
+						}
+					}
+
+					Obligation ob;
+					ob.kind = OB_DECREASES;
+					ob.proc_name = proc_display_name();
+					ob.pos = eff_pos;
+					ob.label = "loop decreases strictly: " + expr_to_string(s->decreases[0]);
+					emit_vc(ob, dec_goal, step_st);
+				}
+			}
+		}
+
+		for (size_t i = 0; i < mod_vars.size(); i++) {
+			const std::string &mv = mod_vars[i];
+			havoc_var(st, mv, mod_types[mv], "post_", eff_pos);
+		}
+		for (size_t i = 0; i < s->invariants.size(); i++) {
+			if (!s->invariants[i]) continue;
+			st->add_assume(subst_expr(s->invariants[i], st->var_env, old_env));
+		}
+		ExprPtr cond_post = s->expr ? subst_expr(s->expr, st->var_env, old_env) : make_bool(true, eff_pos);
+		if (!step_st.broken) {
+			st->add_assume(make_unary(UOP_NOT, cond_post, Type::make_bool(), eff_pos));
+		}
+		if (!s->else_body.empty()) {
+			exec_seq(st, s->else_body);
+		}
+	}
+
+	void exec_call(SymState *st, const StmtPtr &s) {
+		SourcePos eff_pos = s->pos.file.empty() ? fn.pos : s->pos;
+		std::vector<ExprPtr> eval_args;
+		eval_args.reserve(s->call_args.size());
+		for (size_t i = 0; i < s->call_args.size(); i++) {
+			eval_args.push_back(subst_expr(s->call_args[i], st->var_env, old_env));
+		}
+
+		const Func *callee = prog.find_func(s->callee);
+		if (!callee) {
+			for (size_t i = 0; i < s->call_rets.size(); i++) {
+				if (s->call_rets[i].empty()) continue;
+				Type hint = (s->call_rets.size() == 1 && s->target_type.kind != TY_UNIT)
+					? s->target_type
+					: Type::make_unit();
+				havoc_var(st, s->call_rets[i], hint, "call_", eff_pos);
+			}
+			for (size_t i = 0; i < s->modified_vars.size(); i++) {
+				if (s->modified_vars[i].empty()) continue;
+				havoc_var(st, s->modified_vars[i], Type::make_unit(), "call_", eff_pos);
+			}
+			return;
+		}
+
+		VarEnv callee_pre_env;
+		for (size_t i = 0; i < callee->params.size() && i < eval_args.size(); i++) {
+			if (!callee->params[i].name.empty() && eval_args[i]) {
+				callee_pre_env[callee->params[i].name] = eval_args[i];
+			}
+		}
+
+		for (size_t i = 0; i < callee->preconditions.size(); i++) {
+			if (!callee->preconditions[i]) continue;
+			ExprPtr goal = subst_expr(callee->preconditions[i], callee_pre_env, callee_pre_env);
+			Obligation ob;
+			ob.kind = OB_PRE;
+			ob.proc_name = proc_display_name();
+			ob.pos = eff_pos;
+			ob.label = "precondition of " + s->callee + ": " + expr_to_string(callee->preconditions[i]);
+			emit_vc(ob, goal, *st);
+		}
+
+		for (size_t i = 0; i < callee->params.size() && i < eval_args.size(); i++) {
+			if (!callee->params[i].refinement || !eval_args[i]) continue;
+			VarEnv renv = callee_pre_env;
+			renv["it"] = eval_args[i];
+			if (!callee->params[i].name.empty()) {
+				renv[callee->params[i].name] = eval_args[i];
+			}
+			ExprPtr goal = subst_expr(callee->params[i].refinement, renv, callee_pre_env);
+			Obligation ob;
+			ob.kind = OB_TYPE_REFINE;
+			ob.proc_name = proc_display_name();
+			ob.pos = eff_pos;
+			ob.label = "argument refinement for " + callee->params[i].name + " in call to " + s->callee;
+			emit_vc(ob, goal, *st);
+		}
+
+		if (callee->kind == FN_SPEC && callee->spec_body && !s->call_rets.empty() && !s->call_rets[0].empty()) {
+			Type rt = !callee->returns.empty() ? callee->returns[0].type : callee->spec_body->type;
+			ExprPtr call_e = make_spec_call(s->callee, eval_args, rt, eff_pos);
+			ExprPtr ssa = make_fresh_var(s->call_rets[0], "s", rt, eff_pos);
+			st->add_assume(make_binary(BOP_EQ, ssa, call_e, Type::make_bool(), false, eff_pos));
+			st->var_env[s->call_rets[0]] = ssa;
+			st->var_types[s->call_rets[0]] = rt;
+			return;
+		}
+
+		VarEnv callee_post_env = callee_pre_env;
+		std::unordered_set<std::string> havoced_caller_vars;
+
+		for (size_t i = 0; i < callee->params.size() && i < s->call_args.size(); i++) {
+			const Param &cp = callee->params[i];
+			bool is_mut = cp.is_mut_ref ||
+				str_vec_contains(callee->modifies, cp.name) ||
+				str_vec_contains(callee->grows, cp.name);
+			if (!is_mut) continue;
+			if (s->call_args[i] && s->call_args[i]->kind == EX_VAR && !s->call_args[i]->name.empty()) {
+				const std::string &caller_var = s->call_args[i]->name;
+				ExprPtr fv = havoc_var(st, caller_var, cp.type, "mut_", eff_pos);
+				havoced_caller_vars.insert(caller_var);
+				if (!cp.name.empty()) {
+					callee_post_env[cp.name] = fv;
+				}
+			} else if (!cp.name.empty()) {
+				ExprPtr fv = make_fresh_var(cp.name, "mut_", cp.type, eff_pos);
+				assume_type_invariants(st, fv, cp.type, 0);
+				callee_post_env[cp.name] = fv;
+			}
+		}
+
+		for (size_t i = 0; i < s->modified_vars.size(); i++) {
+			const std::string &mv = s->modified_vars[i];
+			if (mv.empty() || havoced_caller_vars.count(mv) > 0) continue;
+			havoc_var(st, mv, Type::make_unit(), "mod_", eff_pos);
+			havoced_caller_vars.insert(mv);
+		}
+
+		size_t n_rets = s->call_rets.size() > callee->returns.size()
+			? s->call_rets.size()
+			: callee->returns.size();
+		for (size_t i = 0; i < n_rets; i++) {
+			std::string rname = (i < s->call_rets.size()) ? s->call_rets[i] : std::string();
+			Type rt = (i < callee->returns.size()) ? callee->returns[i].type : Type::make_unit();
+			if (rt.kind == TY_UNIT && s->call_rets.size() == 1 && s->target_type.kind != TY_UNIT) {
+				rt = s->target_type;
+			}
+			ExprPtr rv = nullptr;
+			if (!rname.empty()) {
+				rv = havoc_var(st, rname, rt, "ret_", eff_pos);
+			} else {
+				Type eff_rt = rt.kind == TY_UNIT ? Type::make_bv(64, false) : rt;
+				std::string base = (i < callee->returns.size() && !callee->returns[i].name.empty())
+					? callee->returns[i].name
+					: std::string("ret");
+				rv = make_fresh_var(base, "_discard_", eff_rt, eff_pos);
+				assume_type_invariants(st, rv, eff_rt, 0);
+			}
+			if (i < callee->returns.size()) {
+				const Param &cr = callee->returns[i];
+				if (!cr.name.empty()) {
+					callee_post_env[cr.name] = rv;
+				}
+				if (cr.refinement) {
+					VarEnv renv = callee_post_env;
+					renv["it"] = rv;
+					if (!cr.name.empty()) renv[cr.name] = rv;
+					st->add_assume(subst_expr(cr.refinement, renv, callee_pre_env));
+				}
+			}
+		}
+
+		for (size_t i = 0; i < callee->grows.size(); i++) {
+			const std::string &gname = callee->grows[i];
+			VarEnv::const_iterator bi = callee_pre_env.find(gname);
+			VarEnv::const_iterator ai = callee_post_env.find(gname);
+			if (bi != callee_pre_env.end() && ai != callee_post_env.end() && bi->second && ai->second) {
+				const Type &gt = unwrap_ref(ai->second->type);
+				if (gt.kind == TY_SLICE || gt.kind == TY_DYN_ARRAY || gt.kind == TY_FIXED_ARRAY) {
+					ExprPtr len_before = make_slice_len(bi->second, eff_pos);
+					ExprPtr len_after = make_slice_len(ai->second, eff_pos);
+					st->add_assume(make_binary(BOP_SGE, len_after, len_before, Type::make_bool(), false, eff_pos));
+				}
+			}
+		}
+
+		for (size_t i = 0; i < callee->postconditions.size(); i++) {
+			if (!callee->postconditions[i]) continue;
+			st->add_assume(subst_expr(callee->postconditions[i], callee_post_env, callee_pre_env));
+		}
+	}
+
+	void exec_stmt(SymState *st, const StmtPtr &s) {
+		if (!s || st->is_exited()) return;
+		SourcePos eff_pos = s->pos.file.empty() ? fn.pos : s->pos;
+
+		switch (s->kind) {
+		case ST_SEQ:
+			exec_seq(st, s->body);
+			break;
+		case ST_ASSIGN: {
+			ExprPtr rhs = subst_expr(s->expr, st->var_env, old_env);
+			if (rhs && !s->target_var.empty()) {
+				Type tt = s->target_type.kind != TY_UNIT ? s->target_type : rhs->type;
+				ExprPtr ssa = make_fresh_var(s->target_var, "s", tt, eff_pos);
+				st->add_assume(make_binary(BOP_EQ, ssa, rhs, Type::make_bool(), false, eff_pos));
+				st->var_env[s->target_var] = ssa;
+				st->var_types[s->target_var] = tt;
+			}
+			break;
+		}
+		case ST_HAVOC:
+			if (!s->target_var.empty()) {
+				havoc_var(st, s->target_var, s->target_type, "h", eff_pos);
+			}
+			break;
+		case ST_SORT:
+			if (!s->target_var.empty()) {
+				ExprPtr old_v = nullptr;
+				VarEnv::const_iterator it = st->var_env.find(s->target_var);
+				if (it != st->var_env.end()) {
+					old_v = it->second;
+				}
+				ExprPtr new_v = havoc_var(st, s->target_var, s->target_type, "sorted", eff_pos);
+				if (old_v && new_v) {
+					ExprPtr old_len = make_slice_len(old_v, eff_pos);
+					ExprPtr new_len = make_slice_len(new_v, eff_pos);
+					st->add_assume(make_binary(BOP_EQ, new_len, old_len, Type::make_bool(), false, eff_pos));
+				}
+			}
+			break;
+		case ST_ASSUME: {
+			ExprPtr a = subst_expr(s->expr, st->var_env, old_env);
+			if (a) {
+				st->add_assume(a);
+			}
+			break;
+		}
+		case ST_ASSERT: {
+			ExprPtr raw_goal = s->obligation.formula ? s->obligation.formula : s->expr;
+			if (raw_goal) {
+				ExprPtr goal = subst_expr(raw_goal, st->var_env, old_env);
+				Obligation ob = s->obligation;
+				if (ob.pos.file.empty()) ob.pos = eff_pos;
+				if (ob.proc_name.empty()) ob.proc_name = proc_display_name();
+				if (ob.label.empty()) ob.label = expr_to_string(raw_goal);
+				emit_vc(ob, goal, *st);
+				st->add_assume(goal);
+			}
+			break;
+		}
+		case ST_BRANCH: {
+			ExprPtr cond = subst_expr(s->expr, st->var_env, old_env);
+			exec_branch(st, cond, s->body, s->else_body, eff_pos);
+			break;
+		}
+		case ST_NONDET_BRANCH: {
+			ExprPtr cond = make_fresh_var("nondet", "_", Type::make_bool(), eff_pos);
+			exec_branch(st, cond, s->body, s->else_body, eff_pos);
+			break;
+		}
+		case ST_OOM_CHECK: {
+			ExprPtr cond = make_fresh_var("oom_ok", "_", Type::make_bool(), eff_pos);
+			exec_branch(st, cond, s->body, s->else_body, eff_pos);
+			break;
+		}
+		case ST_LOOP:
+			exec_loop(st, s);
+			break;
+		case ST_CALL:
+			exec_call(st, s);
+			break;
+		case ST_RETURN: {
+			ExprPtr ret_val = nullptr;
+			if (s->expr) {
+				ExprPtr rhs = subst_expr(s->expr, st->var_env, old_env);
+				std::string rname = s->target_var;
+				Type rtype = s->target_type;
+				if (rname.empty() && !fn.returns.empty()) {
+					rname = fn.returns[0].name;
+					if (rtype.kind == TY_UNIT) rtype = fn.returns[0].type;
+				}
+				if (rtype.kind == TY_UNIT && rhs) {
+					rtype = rhs->type;
+				}
+				if (!rname.empty() && rhs) {
+					ExprPtr ssa = make_fresh_var(rname, "ret", rtype, eff_pos);
+					st->add_assume(make_binary(BOP_EQ, ssa, rhs, Type::make_bool(), false, eff_pos));
+					st->var_env[rname] = ssa;
+					st->var_types[rname] = rtype;
+					ret_val = ssa;
+				} else {
+					ret_val = rhs;
+				}
+			}
+			check_postconditions(*st, eff_pos, ret_val);
+			st->returned = true;
+			break;
+		}
+		}
+	}
+
+	void exec_seq(SymState *st, const std::vector<StmtPtr> &stmts) {
+		for (size_t i = 0; i < stmts.size(); i++) {
+			if (st->is_exited()) break;
+			exec_stmt(st, stmts[i]);
+		}
+	}
+
+	void run() {
+		SymState st;
+
+		for (size_t i = 0; i < fn.params.size(); i++) {
+			const Param &p = fn.params[i];
+			if (p.name.empty()) continue;
+			declare_var(p.name, p.type);
+			ExprPtr pv = make_var(p.name, p.type, fn.pos);
+			st.var_env[p.name] = pv;
+			st.var_types[p.name] = p.type;
+			old_env[p.name] = pv;
+		}
+
+		for (size_t i = 0; i < fn.returns.size(); i++) {
+			const Param &r = fn.returns[i];
+			if (r.name.empty()) continue;
+			if (st.var_env.find(r.name) == st.var_env.end()) {
+				declare_var(r.name, r.type);
+				ExprPtr rv = make_var(r.name, r.type, fn.pos);
+				st.var_env[r.name] = rv;
+				st.var_types[r.name] = r.type;
+			}
+		}
+
+		for (size_t i = 0; i < fn.params.size(); i++) {
+			const Param &p = fn.params[i];
+			if (p.name.empty()) continue;
+			ExprPtr pv = st.var_env[p.name];
+			assume_type_invariants(&st, pv, p.type, 0);
+			if (p.refinement) {
+				VarEnv renv = st.var_env;
+				renv["it"] = pv;
+				renv[p.name] = pv;
+				st.add_assume(subst_expr(p.refinement, renv, old_env));
+			}
+		}
+
+		for (size_t i = 0; i < fn.preconditions.size(); i++) {
+			if (!fn.preconditions[i]) continue;
+			st.add_assume(subst_expr(fn.preconditions[i], st.var_env, old_env));
+		}
+
+		if (fn.body) {
+			exec_stmt(&st, fn.body);
+		}
+
+		if (!st.returned) {
+			check_postconditions(st, fn.pos, nullptr);
+		}
+	}
+};
+
+} // namespace vcgen_impl
+
+void generate_vcs(
+	const Program &prog,
+	const Func &fn,
+	std::vector<VC> *out
+) {
+	if (!out) {
+		return;
+	}
+	if (fn.kind == FN_SPEC || fn.kind == FN_MODEL || fn.is_trusted) {
+		return;
+	}
+	vcgen_impl::VcGenerator gen(prog, fn, out);
+	gen.run();
+}
+
+} // namespace vir
+} // namespace odin_verify

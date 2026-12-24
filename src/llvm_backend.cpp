@@ -326,6 +326,9 @@ gb_internal void lb_equal_proc_generate_body(lbModule *m, lbProcedure *p) {
 		lbValue res = lb_const_bool(m, t_bool, true);
 
 		for_array(i, type->Struct.fields) {
+			if (verify_should_skip_codegen_field(type->Struct.fields[i])) {
+				continue;
+			}
 			lbBlock *next_block = lb_create_block(p, "btrue");
 
 			lbValue pleft  = lb_emit_struct_ep(p, lhs, cast(i32)i);
@@ -507,8 +510,11 @@ gb_internal lbValue lb_hasher_proc_for_type(lbModule *m, Type *type) {
 		auto args = array_make<lbValue>(temporary_allocator(), 2);
 		for_array(i, type->Struct.fields) {
 			GB_ASSERT(type->Struct.offsets != nullptr);
-			i64 offset = type->Struct.offsets[i];
 			Entity *field = type->Struct.fields[i];
+			if (verify_should_skip_codegen_field(field)) {
+				continue;
+			}
+			i64 offset = type->Struct.offsets[i];
 			lbValue field_hasher = lb_hasher_proc_for_type(m, field->type);
 			lbValue ptr = lb_emit_ptr_offset(p, data, lb_const_int(m, t_uintptr, offset));
 
@@ -2727,6 +2733,9 @@ gb_internal Array<lbModule *> lb_modules_by_cost(lbGenerator *gen);
 
 gb_internal void lb_create_global_procedures_and_types(lbGenerator *gen, CheckerInfo *info, bool do_threading) {
 	for (Entity *e : info->entities) {
+		if (verify_should_skip_codegen_entity(e)) {
+			continue;
+		}
 		String  name  = e->token.string;
 		Scope * scope = e->scope;
 
