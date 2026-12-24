@@ -18,6 +18,7 @@
 #include <direct.h>
 #include <sys/stat.h>
 #else
+#include <pthread.h>
 #include <sys/stat.h>
 #include <sys/types.h>
 #endif
@@ -266,14 +267,45 @@ gb_internal int verify_run_checker(Checker *c) {
 	if (jobs.size() >= 8 && max_workers > 1) {
 		size_t num_chunks = jobs.size() < max_workers ? jobs.size() : max_workers;
 		std::vector<VcChunk> chunks(num_chunks);
-		TaskGroup vc_group = {};
 		for (size_t c_idx = 0; c_idx < num_chunks; c_idx++) {
 			chunks[c_idx].jobs = jobs.data();
 			chunks[c_idx].begin = (c_idx * jobs.size()) / num_chunks;
 			chunks[c_idx].end = ((c_idx + 1) * jobs.size()) / num_chunks;
+		}
+#if defined(_WIN32)
+		TaskGroup vc_group = {};
+		for (size_t c_idx = 0; c_idx < num_chunks; c_idx++) {
 			thread_pool_add_task(&vc_group, vc_chunk_worker, &chunks[c_idx]);
 		}
 		thread_pool_wait(&vc_group);
+#else
+		auto pthread_trampoline = [](void *data) -> void * {
+			VcChunk *chunk = (VcChunk *)data;
+			for (size_t k = chunk->begin; k < chunk->end; k++) {
+				VcJob *job = &chunk->jobs[k];
+				*job->out = smt_check_vc(*job->z3api, *job->prog, *job->vc, *job->smt_opts, job->dump_idx);
+			}
+			return nullptr;
+		};
+		pthread_attr_t attr;
+		pthread_attr_init(&attr);
+		pthread_attr_setstacksize(&attr, 8U * 1024U * 1024U);
+		std::vector<pthread_t> threads(num_chunks);
+		std::vector<bool> started(num_chunks, false);
+		for (size_t c_idx = 0; c_idx < num_chunks; c_idx++) {
+			if (pthread_create(&threads[c_idx], &attr, pthread_trampoline, &chunks[c_idx]) == 0) {
+				started[c_idx] = true;
+			} else {
+				vc_chunk_worker(&chunks[c_idx]);
+			}
+		}
+		pthread_attr_destroy(&attr);
+		for (size_t c_idx = 0; c_idx < num_chunks; c_idx++) {
+			if (started[c_idx]) {
+				pthread_join(threads[c_idx], nullptr);
+			}
+		}
+#endif
 	} else {
 		for (size_t k = 0; k < jobs.size(); k++) {
 			vc_worker(&jobs[k]);

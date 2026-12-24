@@ -207,6 +207,11 @@ static ExprPtr make_default_expr(const Program *prog, const Type &t_in, const So
 		e->type = t;
 		return e;
 	}
+	case TY_FLOAT: {
+		ExprPtr e = make_bv(0, 0, t.bv_width > 0 ? t.bv_width : 64, false, pos);
+		e->type = t;
+		return e;
+	}
 	case TY_ENUM: {
 		int64_t v = 0;
 		const EnumDef *def = prog ? prog->find_enum(t.name) : nullptr;
@@ -531,12 +536,78 @@ static void scan_control_rec(::Ast *node, const std::string &target_label, bool 
 		}
 		break;
 	}
+	case ::Ast_OrBranchExpr: {
+		scan_control_rec(node->OrBranchExpr.expr, target_label, is_loop, inside_nested_loop, inside_nested_switch, out);
+		std::string lbl = extract_label_name(node->OrBranchExpr.label);
+		if (node->OrBranchExpr.token.kind == ::Token_or_break) {
+			if (!lbl.empty()) {
+				if (!target_label.empty() && lbl == target_label) {
+					out->has_break = true;
+				}
+			} else if (!inside_nested_loop && !inside_nested_switch) {
+				out->has_break = true;
+			}
+		} else if (node->OrBranchExpr.token.kind == ::Token_or_continue) {
+			if (!lbl.empty()) {
+				if (is_loop && !target_label.empty() && lbl == target_label) {
+					out->has_continue = true;
+				}
+			} else if (is_loop && !inside_nested_loop) {
+				out->has_continue = true;
+			}
+		}
+		break;
+	}
+	case ::Ast_ExprStmt:
+		scan_control_rec(node->ExprStmt.expr, target_label, is_loop, inside_nested_loop, inside_nested_switch, out);
+		break;
+	case ::Ast_ValueDecl:
+		for (isize i = 0; i < node->ValueDecl.values.count; i++) {
+			scan_control_rec(node->ValueDecl.values[i], target_label, is_loop, inside_nested_loop, inside_nested_switch, out);
+		}
+		break;
+	case ::Ast_AssignStmt:
+		for (isize i = 0; i < node->AssignStmt.rhs.count; i++) {
+			scan_control_rec(node->AssignStmt.rhs[i], target_label, is_loop, inside_nested_loop, inside_nested_switch, out);
+		}
+		break;
+	case ::Ast_ParenExpr:
+		scan_control_rec(node->ParenExpr.expr, target_label, is_loop, inside_nested_loop, inside_nested_switch, out);
+		break;
+	case ::Ast_CallExpr:
+		for (isize i = 0; i < node->CallExpr.args.count; i++) {
+			scan_control_rec(node->CallExpr.args[i], target_label, is_loop, inside_nested_loop, inside_nested_switch, out);
+		}
+		break;
+	case ::Ast_BinaryExpr:
+		scan_control_rec(node->BinaryExpr.left, target_label, is_loop, inside_nested_loop, inside_nested_switch, out);
+		scan_control_rec(node->BinaryExpr.right, target_label, is_loop, inside_nested_loop, inside_nested_switch, out);
+		break;
+	case ::Ast_UnaryExpr:
+		scan_control_rec(node->UnaryExpr.expr, target_label, is_loop, inside_nested_loop, inside_nested_switch, out);
+		break;
+	case ::Ast_SelectorExpr:
+		scan_control_rec(node->SelectorExpr.expr, target_label, is_loop, inside_nested_loop, inside_nested_switch, out);
+		break;
+	case ::Ast_IndexExpr:
+		scan_control_rec(node->IndexExpr.expr, target_label, is_loop, inside_nested_loop, inside_nested_switch, out);
+		scan_control_rec(node->IndexExpr.index, target_label, is_loop, inside_nested_loop, inside_nested_switch, out);
+		break;
+	case ::Ast_OrElseExpr:
+		scan_control_rec(node->OrElseExpr.x, target_label, is_loop, inside_nested_loop, inside_nested_switch, out);
+		scan_control_rec(node->OrElseExpr.y, target_label, is_loop, inside_nested_loop, inside_nested_switch, out);
+		break;
+	case ::Ast_OrReturnExpr:
+		scan_control_rec(node->OrReturnExpr.expr, target_label, is_loop, inside_nested_loop, inside_nested_switch, out);
+		break;
 	case ::Ast_BlockStmt:
 		for (isize i = 0; i < node->BlockStmt.stmts.count; i++) {
 			scan_control_rec(node->BlockStmt.stmts[i], target_label, is_loop, inside_nested_loop, inside_nested_switch, out);
 		}
 		break;
 	case ::Ast_IfStmt:
+		scan_control_rec(node->IfStmt.init, target_label, is_loop, inside_nested_loop, inside_nested_switch, out);
+		scan_control_rec(node->IfStmt.cond, target_label, is_loop, inside_nested_loop, inside_nested_switch, out);
 		scan_control_rec(node->IfStmt.body, target_label, is_loop, inside_nested_loop, inside_nested_switch, out);
 		scan_control_rec(node->IfStmt.else_stmt, target_label, is_loop, inside_nested_loop, inside_nested_switch, out);
 		break;
@@ -577,7 +648,8 @@ struct ControlTarget {
 	std::string cont_flag;
 	bool        has_break;
 	bool        has_cont;
-	ControlTarget() : is_loop(false), has_break(false), has_cont(false) {}
+	size_t      defer_depth;
+	ControlTarget() : is_loop(false), has_break(false), has_cont(false), defer_depth(0) {}
 };
 
 struct PtrPathStep {
@@ -612,12 +684,14 @@ struct FuncCtx {
 	std::unordered_map<std::string, PtrArgTarget> ptr_aliases;
 	std::unordered_set<std::string>               pointer_vars;
 	std::vector<ControlTarget>                    control_stack;
+	std::vector<std::vector<::Ast *>>             defer_scopes;
 	bool                                          emitted_branch_flag;
+	bool                                          in_defer;
 
 	FuncCtx()
 		: fn(nullptr), proc_entity(nullptr), is_wrapping(false),
 		  is_spec(false), is_model(false), in_contract(false),
-		  emitted_branch_flag(false) {}
+		  emitted_branch_flag(false), in_defer(false) {}
 };
 
 struct LValueStep {
@@ -768,7 +842,14 @@ struct Lowerer {
 			if (bt->kind == ::Type_Union) {
 				return register_union(t, bt, pos);
 			}
+			if (bt->kind == ::Type_BitField) {
+				return register_bit_field(t, bt, pos);
+			}
 			Type res = lower_type(bt, pos);
+			if (t->Named.type_name != nullptr && t->Named.name.len > 0 && res.name.empty()) {
+				std::string pkg = get_entity_pkg_name(t->Named.type_name);
+				res.name = pkg.empty() ? odin_str(t->Named.name) : (pkg + "." + odin_str(t->Named.name));
+			}
 			type_cache[t] = res;
 			return res;
 		}
@@ -836,11 +917,8 @@ struct Lowerer {
 			type_cache[t] = res;
 			return res;
 		}
-		case ::Type_BitField: {
-			Type res = lower_type(t->BitField.backing_type, pos);
-			type_cache[t] = res;
-			return res;
-		}
+		case ::Type_BitField:
+			return register_bit_field(nullptr, t, pos);
 		case ::Type_Proc: {
 			Type res = Type::make_bv(target_ptr_bits(), false);
 			type_cache[t] = res;
@@ -900,7 +978,23 @@ struct Lowerer {
 		case ::Basic_uint:    return Type::make_bv(target_int_bits(), false);
 		case ::Basic_uintptr: return Type::make_bv(target_ptr_bits(), false);
 		case ::Basic_rawptr:
-		case ::Basic_typeid:  return Type::make_bv(target_ptr_bits(), false);
+		case ::Basic_typeid:
+		case ::Basic_any:
+			return Type::make_bv(target_ptr_bits(), false);
+
+		case ::Basic_f16:
+		case ::Basic_f16le:
+		case ::Basic_f16be:
+			return Type::make_float(16);
+		case ::Basic_f32:
+		case ::Basic_f32le:
+		case ::Basic_f32be:
+			return Type::make_float(32);
+		case ::Basic_f64:
+		case ::Basic_f64le:
+		case ::Basic_f64be:
+		case ::Basic_UntypedFloat:
+			return Type::make_float(64);
 
 		case ::Basic_UntypedInteger:
 			return Type::make_bv(target_int_bits(), true);
@@ -923,6 +1017,50 @@ struct Lowerer {
 			return Type::make_unit();
 		}
 		}
+	}
+
+	Type register_bit_field(::Type *named_t, ::Type *bf_t, const SourcePos &pos) {
+		::Type *key = named_t != nullptr ? named_t : bf_t;
+		std::unordered_map<::Type *, Type>::const_iterator cit = type_cache.find(key);
+		if (cit != type_cache.end()) {
+			return cit->second;
+		}
+		if (named_t == nullptr) {
+			std::unordered_map<::Type *, Type>::const_iterator bit = type_cache.find(bf_t);
+			if (bit != type_cache.end()) {
+				return bit->second;
+			}
+		}
+		std::string base_name;
+		std::string pkg_name;
+		if (named_t != nullptr && named_t->kind == ::Type_Named) {
+			base_name = odin_str(named_t->Named.name);
+			pkg_name = get_entity_pkg_name(named_t->Named.type_name);
+		}
+		std::string sname = alloc_unique_name(base_name, pkg_name, &used_struct_names);
+		Type vir_t = Type::make_struct(sname);
+		type_cache[key] = vir_t;
+		if (named_t != nullptr) {
+			type_cache[bf_t] = vir_t;
+		}
+		size_t idx = prog->structs.size();
+		StructDef sdef;
+		sdef.name = sname;
+		sdef.binder = "it";
+		prog->structs.push_back(sdef);
+		prog->struct_index[sname] = idx;
+
+		std::vector<FieldDef> fields;
+		for (isize i = 0; i < bf_t->BitField.fields.count; i++) {
+			::Entity *fe = bf_t->BitField.fields[i];
+			if (fe == nullptr) continue;
+			FieldDef fd;
+			fd.name = odin_str(fe->token.string);
+			fd.type = lower_type(fe->type, pos);
+			fields.push_back(std::move(fd));
+		}
+		prog->structs[idx].fields = std::move(fields);
+		return vir_t;
 	}
 
 	Type register_struct(::Type *named_t, ::Type *struct_t, const SourcePos &pos) {
@@ -1326,6 +1464,29 @@ struct Lowerer {
 		}
 	}
 
+	ExprPtr try_wrap_into_union(const ExprPtr &e, const Type &src, const Type &dst, const SourcePos &pos, int depth = 0) {
+		if (depth >= 4 || dst.kind != TY_UNION) return nullptr;
+		const UnionDef *udef = prog->find_union(dst.name);
+		if (!udef) return nullptr;
+		for (size_t i = 0; i < udef->variants.size(); i++) {
+			if (udef->variants[i].equals(src)) {
+				return make_union_mk(dst, (int)i, e, pos);
+			}
+		}
+		if (src.kind == TY_UNIT && !udef->variants.empty() && udef->variants[0].kind == TY_UNIT) {
+			return make_union_mk(dst, 0, e, pos);
+		}
+		for (size_t i = 0; i < udef->variants.size(); i++) {
+			if (udef->variants[i].kind == TY_UNION) {
+				ExprPtr inner = try_wrap_into_union(e, src, udef->variants[i], pos, depth + 1);
+				if (inner) {
+					return make_union_mk(dst, (int)i, inner, pos);
+				}
+			}
+		}
+		return nullptr;
+	}
+
 	ExprPtr coerce_to_type(const ExprPtr &e, const Type &dst_in, const SourcePos &pos) {
 		if (!e) return nullptr;
 		const Type &src = unwrap_ref(e->type);
@@ -1333,22 +1494,10 @@ struct Lowerer {
 		if (src.equals(dst) || dst.kind == TY_UNIT) {
 			return e;
 		}
-		if (dst.kind == TY_UNION && src.kind != TY_UNION) {
-			const UnionDef *udef = prog->find_union(dst.name);
-			if (udef) {
-				int tag = -1;
-				for (size_t i = 0; i < udef->variants.size(); i++) {
-					if (udef->variants[i].equals(src)) {
-						tag = (int)i;
-						break;
-					}
-				}
-				if (tag < 0 && src.kind == TY_UNIT && !udef->variants.empty() && udef->variants[0].kind == TY_UNIT) {
-					tag = 0;
-				}
-				if (tag >= 0) {
-					return make_union_mk(dst, tag, e, pos);
-				}
+		if (dst.kind == TY_UNION) {
+			ExprPtr wrapped = try_wrap_into_union(e, src, dst, pos);
+			if (wrapped) {
+				return wrapped;
 			}
 		}
 		if (e->kind == EX_BV_LIT && is_bv_like(dst)) {
@@ -1376,6 +1525,13 @@ struct Lowerer {
 		}
 		if (e->kind == EX_BV_LIT && dst.kind == TY_MATH_INT) {
 			return make_math_int(e, pos);
+		}
+		if (dst.kind == TY_BV && !is_bv_like(src) && src.kind != TY_BOOL && src.kind != TY_MATH_INT && src.kind != TY_FLOAT) {
+			ExprPtr a = std::make_shared<Expr>();
+			a->kind = EX_ANY;
+			a->type = dst;
+			a->pos = pos;
+			return a;
 		}
 		return make_cast(e, dst, pos);
 	}
@@ -1570,7 +1726,31 @@ struct Lowerer {
 				e->type = ut;
 				return e;
 			}
-			return make_bv(u.hi, u.lo, w, ut.is_signed, pos);
+			ExprPtr e = make_bv(u.hi, u.lo, w, ut.is_signed, pos);
+			e->type = ut;
+			return e;
+		}
+		case ::ExactValue_Float: {
+			uint32_t fw = 64;
+			if (odin_t != nullptr && odin_t->kind != ::Type_Invalid) {
+				Type ft = lower_type(odin_t, pos);
+				if (ft.kind == TY_FLOAT && ft.bv_width > 0) fw = ft.bv_width;
+			} else if (expected_t != nullptr && unwrap_ref(*expected_t).kind == TY_FLOAT && unwrap_ref(*expected_t).bv_width > 0) {
+				fw = unwrap_ref(*expected_t).bv_width;
+			}
+			uint64_t bits = 0;
+			if (fw == 32) {
+				float fv = (float)val.value_float;
+				uint32_t u32 = 0;
+				memcpy(&u32, &fv, sizeof(u32));
+				bits = u32;
+			} else {
+				double dv = val.value_float;
+				memcpy(&bits, &dv, sizeof(bits));
+			}
+			ExprPtr e = make_bv(0, bits, fw, false, pos);
+			e->type = Type::make_float(fw);
+			return e;
 		}
 		case ::ExactValue_Typeid:
 			return make_bv(0, (uint64_t)(uintptr_t)val.value_typeid, target_ptr_bits(), false, pos);
@@ -1764,6 +1944,38 @@ struct Lowerer {
 		switch (node->kind) {
 		case ::Ast_Ident:
 			return lower_ident(ctx, node, expected_t, stmts);
+		case ::Ast_Implicit: {
+			if (node->Implicit.kind == ::Token_context) {
+				::Type *ot = ::type_of_expr(node);
+				Type ct = (ot != nullptr && ot->kind != ::Type_Invalid) ? lower_type(ot, pos) : Type::make_unit();
+				std::string cname = "__odin_context";
+				if (ctx->local_vars.count(cname) == 0) {
+					ctx->local_vars[cname] = ct;
+				}
+				return make_var(cname, ct, pos);
+			}
+			return make_unit_lit(pos);
+		}
+		case ::Ast_Uninit: {
+			Type ut = expected_t ? *expected_t : lower_type(::type_of_expr(node), pos);
+			if (ut.kind == TY_UNIT) return make_unit_lit(pos);
+			ExprPtr a = std::make_shared<Expr>();
+			a->kind = EX_ANY;
+			a->type = ut;
+			a->pos = pos;
+			return a;
+		}
+		case ::Ast_ProcLit: {
+			uint64_t tag = (uint64_t)(uintptr_t)node;
+			if (tag == 0) tag = 1;
+			return make_bv(0, tag, target_ptr_bits(), false, pos);
+		}
+		case ::Ast_OrReturnExpr:
+			return lower_or_return_expr(ctx, node, expected_t, stmts);
+		case ::Ast_OrElseExpr:
+			return lower_or_else_expr(ctx, node, expected_t, stmts);
+		case ::Ast_OrBranchExpr:
+			return lower_or_branch_expr(ctx, node, expected_t, stmts);
 		case ::Ast_BasicLit:
 			return lower_basic_lit_fallback(node, expected_t, pos);
 		case ::Ast_ImplicitSelectorExpr:
@@ -1789,6 +2001,23 @@ struct Lowerer {
 			Type dst = lower_type(::type_of_expr(node), pos);
 			ExprPtr inner = lower_expr(ctx, node->TypeCast.expr, &dst, stmts);
 			Type src_t = inner ? inner->type : Type::make_unit();
+			bool is_transmute = (node->TypeCast.token.kind == ::Token_transmute);
+			if (is_transmute) {
+				const Type &usrc = unwrap_ref(src_t);
+				const Type &udst = unwrap_ref(dst);
+				if (usrc.equals(udst)) return inner;
+				if ((is_bv_like(usrc) || usrc.kind == TY_FLOAT) && (is_bv_like(udst) || udst.kind == TY_FLOAT)) {
+					ExprPtr c = make_cast(inner, udst, pos);
+					c->wrapping = true;
+					emit_enum_valid_check(ctx, c, src_t, dst, stmts, pos);
+					return c;
+				}
+				ExprPtr a = std::make_shared<Expr>();
+				a->kind = EX_ANY;
+				a->type = udst;
+				a->pos = pos;
+				return a;
+			}
 			ExprPtr res = coerce_to_type(inner, dst, pos);
 			emit_enum_valid_check(ctx, res, src_t, dst, stmts, pos);
 			return res;
@@ -1913,6 +2142,12 @@ struct Lowerer {
 			return make_var(name, vt, pos);
 		}
 
+		if (e->kind == ::Entity_Procedure || e->kind == ::Entity_ProcGroup) {
+			uint64_t tag = (uint64_t)(uintptr_t)e;
+			if (tag == 0) tag = 1;
+			return make_bv(0, tag, target_ptr_bits(), false, pos);
+		}
+
 		report_error(pos, "unsupported identifier entity in verification lowering: " + name);
 		return make_unit_lit(pos);
 	}
@@ -1930,6 +2165,24 @@ struct Lowerer {
 				U128 u = bigint_to_u128(&ev.value_integer, w);
 				return make_bv(u.hi, u.lo, w, t.is_signed, pos);
 			}
+		}
+		if (tok.kind == ::Token_Float) {
+			std::string s = odin_str(tok.string);
+			double dv = strtod(s.c_str(), nullptr);
+			uint32_t fw = (expected_t && unwrap_ref(*expected_t).kind == TY_FLOAT && unwrap_ref(*expected_t).bv_width > 0)
+				? unwrap_ref(*expected_t).bv_width : 64;
+			uint64_t bits = 0;
+			if (fw == 32) {
+				float fv = (float)dv;
+				uint32_t u32 = 0;
+				memcpy(&u32, &fv, sizeof(u32));
+				bits = u32;
+			} else {
+				memcpy(&bits, &dv, sizeof(bits));
+			}
+			ExprPtr e = make_bv(0, bits, fw, false, pos);
+			e->type = Type::make_float(fw);
+			return e;
 		}
 		report_error(pos, "unsupported literal in verification lowering: " + odin_str(tok.string));
 		return make_unit_lit(pos);
@@ -2174,6 +2427,23 @@ struct Lowerer {
 			}
 		}
 
+		if (lt.kind == TY_FLOAT || rt.kind == TY_FLOAT) {
+			Type ft = lt.kind == TY_FLOAT ? lt : rt;
+			switch (op) {
+			case ::Token_Add:   return make_binary(BOP_ADD, l, r, ft, true, pos);
+			case ::Token_Sub:   return make_binary(BOP_SUB, l, r, ft, true, pos);
+			case ::Token_Mul:   return make_binary(BOP_MUL, l, r, ft, true, pos);
+			case ::Token_Quo:   return make_binary(BOP_UDIV, l, r, ft, true, pos);
+			case ::Token_CmpEq: return make_binary(BOP_EQ, l, r, Type::make_bool(), true, pos);
+			case ::Token_NotEq: return make_binary(BOP_NE, l, r, Type::make_bool(), true, pos);
+			case ::Token_Lt:    return make_binary(BOP_ULT, l, r, Type::make_bool(), false, pos);
+			case ::Token_LtEq:  return make_binary(BOP_ULE, l, r, Type::make_bool(), false, pos);
+			case ::Token_Gt:    return make_binary(BOP_UGT, l, r, Type::make_bool(), false, pos);
+			case ::Token_GtEq:  return make_binary(BOP_UGE, l, r, Type::make_bool(), false, pos);
+			default: break;
+			}
+		}
+
 		if (lt.kind == TY_MATH_INT || rt.kind == TY_MATH_INT) {
 			if (lt.kind != TY_MATH_INT) l = make_math_int(l, pos);
 			if (rt.kind != TY_MATH_INT) r = make_math_int(r, pos);
@@ -2366,6 +2636,34 @@ struct Lowerer {
 		::TokenKind op = node->BinaryExpr.op.kind;
 		::Ast *lhs_ast = node->BinaryExpr.left;
 		::Ast *rhs_ast = node->BinaryExpr.right;
+
+		if (op == ::Token_CmpEq || op == ::Token_NotEq) {
+			auto is_nil_expr = [](::Ast *a) -> bool {
+				::Ast *u = ::unparen_expr(a);
+				if (u == nullptr || u->kind != ::Ast_Ident) return false;
+				::Entity *e = ::entity_of_node(u);
+				if (e != nullptr && e->kind == ::Entity_Nil) return true;
+				return odin_str(u->Ident.token.string) == "nil";
+			};
+			bool l_nil = is_nil_expr(lhs_ast);
+			bool r_nil = is_nil_expr(rhs_ast);
+			if (l_nil != r_nil) {
+				::Ast *val_ast = l_nil ? rhs_ast : lhs_ast;
+				::Type *vot = ::type_of_expr(val_ast);
+				::Type *vbt = vot != nullptr ? ::base_type(vot) : nullptr;
+				if (vbt != nullptr && vbt->kind == ::Type_Union) {
+					ExprPtr u = lower_expr(ctx, val_ast, nullptr, stmts);
+					const Type &ut = unwrap_ref(u->type);
+					if (ut.kind == TY_UNION) {
+						const UnionDef *ud = prog->find_union(ut.name);
+						if (ud && !ud->variants.empty() && ud->variants[0].kind == TY_UNIT) {
+							ExprPtr tag_e = make_union_tag(u, pos);
+							return make_binary(op == ::Token_CmpEq ? BOP_EQ : BOP_NE, tag_e, make_bv(0, 0, 32, false, pos), Type::make_bool(), false, pos);
+						}
+					}
+				}
+			}
+		}
 
 		if ((op == ::Token_CmpAnd || op == ::Token_CmpOr) && !ctx->in_contract && stmts != nullptr) {
 			ExprPtr l = lower_expr(ctx, lhs_ast, nullptr, stmts);
@@ -2767,7 +3065,9 @@ struct Lowerer {
 			}
 		}
 
-		if (is_runtime_or_builtin && (ast_name == "make" || ent_name == "make_map" || ent_name == "make_map_cap")) {
+		if (is_runtime_or_builtin && (ast_name == "make" || ent_name == "make_map" || ent_name == "make_map_cap" ||
+		    ent_name == "make_slice" || ent_name == "make_dynamic_array" || ent_name == "make_dynamic_array_len" ||
+		    ent_name == "make_dynamic_array_len_cap")) {
 			if (call_node->CallExpr.args.count >= 1) {
 				::Type *call_ot = ::type_of_expr(call_node);
 				::Type *first_t = call_ot;
@@ -2789,7 +3089,360 @@ struct Lowerer {
 					if (single_ret_out) *single_ret_out = mk;
 					return true;
 				}
+				if (bt != nullptr && (bt->kind == ::Type_Slice || bt->kind == ::Type_DynamicArray)) {
+					Type st = lower_type(first_t, pos);
+					ExprPtr req_len;
+					bool has_len_arg = false;
+					if (call_node->CallExpr.args.count >= 2) {
+						::Ast *a1 = call_node->CallExpr.args[1];
+						if (a1 != nullptr && a1->kind != ::Ast_FieldValue) {
+							::Type *a1t = ::type_of_expr(a1);
+							::Type *a1bt = a1t != nullptr ? ::base_type(a1t) : nullptr;
+							if (a1bt != nullptr && a1bt->kind == ::Type_Basic && (a1bt->Basic.flags & ::BasicFlag_Integer)) {
+								req_len = widen_index_to_bv64(lower_expr(ctx, a1, nullptr, stmts), pos);
+								has_len_arg = true;
+							}
+						}
+					}
+					if (!has_len_arg) {
+						req_len = make_bv(0, 0, 64, true, pos);
+					}
+					if (!ctx->in_contract && stmts != nullptr && has_len_arg) {
+						stmts->push_back(make_assert_stmt(
+							OB_SLICE_BOUNDS,
+							ctx->fn ? ctx->fn->name : "",
+							"make length non-negative",
+							make_binary(BOP_SGE, req_len, make_bv(0, 0, 64, true, pos), Type::make_bool(), false, pos),
+							pos
+						));
+					}
+					std::string mk_var = (ret_targets.size() >= 1 && !ret_targets[0].empty()) ? ret_targets[0] : fresh_tmp("make");
+					if (ctx->local_vars.count(mk_var) == 0) ctx->local_vars[mk_var] = st;
+					bool wants_err = (ret_targets.size() >= 2 && !ret_targets[1].empty());
+					bool do_oom = (ctx->fn != nullptr && ctx->fn->model_cfg.check_oom) || wants_err;
+					Type err_t = Type::make_bv(8, false);
+					if (call_ot != nullptr && call_ot->kind == ::Type_Tuple && call_ot->Tuple.variables.count >= 2) {
+						err_t = lower_type(call_ot->Tuple.variables[1]->type, pos);
+					}
+					ExprPtr zero_slice = std::make_shared<Expr>();
+					zero_slice->kind = EX_SLICE_MK;
+					zero_slice->type = st;
+					zero_slice->bool_val = true;
+					zero_slice->args.push_back(req_len);
+					zero_slice->pos = pos;
+					if (stmts != nullptr) {
+						if (do_oom) {
+							std::vector<StmtPtr> ok_b;
+							ok_b.push_back(make_assign_stmt(mk_var, st, zero_slice, pos));
+							if (wants_err) ok_b.push_back(make_assign_stmt(ret_targets[1], err_t, make_default_expr(prog, err_t, pos), pos));
+							std::vector<StmtPtr> oom_b;
+							oom_b.push_back(make_assign_stmt(mk_var, st, make_default_expr(prog, st, pos), pos));
+							if (wants_err) {
+								ExprPtr oom_val = (err_t.kind == TY_ENUM) ? make_enum_lit(err_t, U128(0, 1), pos) : make_bv(0, 1, bv_width_of(err_t), false, pos);
+								oom_b.push_back(make_assign_stmt(ret_targets[1], err_t, oom_val, pos));
+							}
+							StmtPtr oom_s = std::make_shared<Stmt>();
+							oom_s->kind = ST_OOM_CHECK;
+							oom_s->pos = pos;
+							oom_s->body = std::move(ok_b);
+							oom_s->else_body = std::move(oom_b);
+							stmts->push_back(oom_s);
+						} else {
+							stmts->push_back(make_assign_stmt(mk_var, st, zero_slice, pos));
+						}
+					}
+					if (single_ret_out) *single_ret_out = make_var(mk_var, st, pos);
+					return true;
+				}
 			}
+		}
+
+		if (is_runtime_or_builtin &&
+		    (ast_name == "delete" || ast_name == "free" ||
+		     ent_name == "delete_slice" || ent_name == "delete_dynamic_array" ||
+		     ent_name == "delete_map" || ent_name == "delete_string" || ent_name == "delete_cstring" ||
+		     ent_name == "free")) {
+			::Type *call_ot = ::type_of_expr(call_node);
+			Type err_t = (call_ot != nullptr && call_ot->kind != ::Type_Invalid) ? lower_type(call_ot, pos) : Type::make_unit();
+			if (stmts != nullptr && ret_targets.size() >= 1 && !ret_targets[0].empty() && err_t.kind != TY_UNIT) {
+				stmts->push_back(make_assign_stmt(ret_targets[0], err_t, make_default_expr(prog, err_t, pos), pos));
+			}
+			if (single_ret_out) *single_ret_out = (err_t.kind != TY_UNIT) ? make_default_expr(prog, err_t, pos) : make_unit_lit(pos);
+			return true;
+		}
+
+		if (is_runtime_or_builtin &&
+		    (ast_name == "reserve" || ent_name == "reserve_dynamic_array" || ent_name == "reserve_map")) {
+			if (call_node->CallExpr.args.count >= 2 && stmts != nullptr) {
+				ExprPtr cap_e = widen_index_to_bv64(lower_expr(ctx, call_node->CallExpr.args[1], nullptr, stmts), pos);
+				if (!ctx->in_contract) {
+					stmts->push_back(make_assert_stmt(
+						OB_SLICE_BOUNDS,
+						ctx->fn ? ctx->fn->name : "",
+						"reserve capacity non-negative",
+						make_binary(BOP_SGE, cap_e, make_bv(0, 0, 64, true, pos), Type::make_bool(), false, pos),
+						pos
+					));
+				}
+			}
+			::Type *call_ot = ::type_of_expr(call_node);
+			Type err_t = (call_ot != nullptr && call_ot->kind != ::Type_Invalid) ? lower_type(call_ot, pos) : Type::make_unit();
+			bool wants_err = (ret_targets.size() >= 1 && !ret_targets[0].empty() && err_t.kind != TY_UNIT);
+			if (wants_err && stmts != nullptr) {
+				std::vector<StmtPtr> ok_b;
+				ok_b.push_back(make_assign_stmt(ret_targets[0], err_t, make_default_expr(prog, err_t, pos), pos));
+				std::vector<StmtPtr> oom_b;
+				ExprPtr oom_val = (err_t.kind == TY_ENUM) ? make_enum_lit(err_t, U128(0, 1), pos) : make_bv(0, 1, bv_width_of(err_t), false, pos);
+				oom_b.push_back(make_assign_stmt(ret_targets[0], err_t, oom_val, pos));
+				StmtPtr oom_s = std::make_shared<Stmt>();
+				oom_s->kind = ST_OOM_CHECK;
+				oom_s->pos = pos;
+				oom_s->body = std::move(ok_b);
+				oom_s->else_body = std::move(oom_b);
+				stmts->push_back(oom_s);
+			}
+			if (single_ret_out) *single_ret_out = (err_t.kind != TY_UNIT) ? make_default_expr(prog, err_t, pos) : make_unit_lit(pos);
+			return true;
+		}
+
+		if (is_runtime_or_builtin &&
+		    (ast_name == "shrink" || ent_name == "shrink_dynamic_array")) {
+			if (call_node->CallExpr.args.count >= 2 && stmts != nullptr) {
+				::Ast *target_arg = ::unparen_expr(call_node->CallExpr.args[0]);
+				bool had_addr_of = false;
+				if (target_arg != nullptr && target_arg->kind == ::Ast_UnaryExpr && target_arg->UnaryExpr.op.kind == ::Token_And) {
+					target_arg = ::unparen_expr(target_arg->UnaryExpr.expr);
+					had_addr_of = true;
+				}
+				std::string root_var;
+				Type root_type;
+				std::vector<LValueStep> lv_steps;
+				ExprPtr dyn_e;
+				if (target_arg != nullptr && decompose_lvalue(ctx, target_arg, &root_var, &root_type, &lv_steps, &dyn_e, stmts, !had_addr_of)) {
+					const Type &udyn = unwrap_ref(dyn_e->type);
+					ExprPtr new_len = widen_index_to_bv64(lower_expr(ctx, call_node->CallExpr.args[1], nullptr, stmts), pos);
+					if (!ctx->in_contract) {
+						ExprPtr zero = make_bv(0, 0, 64, true, pos);
+						ExprPtr old_len = make_slice_len(dyn_e, pos);
+						stmts->push_back(make_assert_stmt(
+							OB_SLICE_BOUNDS,
+							ctx->fn ? ctx->fn->name : "",
+							"shrink length in bounds",
+							conjoin(make_binary(BOP_SGE, new_len, zero, Type::make_bool(), false, pos),
+							        make_binary(BOP_SLE, new_len, old_len, Type::make_bool(), false, pos), pos),
+							pos
+						));
+					}
+					ExprPtr shrunk = make_slice_sub(dyn_e, make_bv(0, 0, 64, true, pos), new_len, udyn, pos);
+					commit_lvalue_assign(ctx, root_var, root_type, lv_steps, shrunk, stmts, pos);
+				}
+			}
+			if (single_ret_out) *single_ret_out = make_unit_lit(pos);
+			return true;
+		}
+
+		if (is_runtime_or_builtin &&
+		    (ast_name == "pop" || ast_name == "pop_safe" || ent_name == "pop" || ent_name == "pop_safe")) {
+			bool is_safe = (ast_name == "pop_safe" || ent_name == "pop_safe");
+			if (call_node->CallExpr.args.count >= 1 && stmts != nullptr) {
+				::Ast *target_arg = ::unparen_expr(call_node->CallExpr.args[0]);
+				bool had_addr_of = false;
+				if (target_arg != nullptr && target_arg->kind == ::Ast_UnaryExpr && target_arg->UnaryExpr.op.kind == ::Token_And) {
+					target_arg = ::unparen_expr(target_arg->UnaryExpr.expr);
+					had_addr_of = true;
+				}
+				std::string root_var;
+				Type root_type;
+				std::vector<LValueStep> lv_steps;
+				ExprPtr dyn_e;
+				if (target_arg != nullptr && decompose_lvalue(ctx, target_arg, &root_var, &root_type, &lv_steps, &dyn_e, stmts, !had_addr_of)) {
+					const Type &udyn = unwrap_ref(dyn_e->type);
+					Type elem_t = udyn.elem ? *udyn.elem : Type::make_bv(64, false);
+					ExprPtr old_len = make_slice_len(dyn_e, pos);
+					ExprPtr zero = make_bv(0, 0, 64, true, pos);
+					ExprPtr one = make_bv(0, 1, 64, true, pos);
+					ExprPtr last_idx = make_binary(BOP_SUB, old_len, one, Type::make_bv(64, true), true, pos);
+					ExprPtr popped = make_slice_get(dyn_e, last_idx, elem_t, pos);
+					ExprPtr shrunk = make_slice_sub(dyn_e, zero, last_idx, udyn, pos);
+					if (is_safe) {
+						ExprPtr has_elem = make_binary(BOP_SGT, old_len, zero, Type::make_bool(), false, pos);
+						std::string vname = (ret_targets.size() >= 1 && !ret_targets[0].empty()) ? ret_targets[0] : fresh_tmp("pop");
+						if (ctx->local_vars.count(vname) == 0) ctx->local_vars[vname] = elem_t;
+						std::vector<StmtPtr> then_b;
+						then_b.push_back(make_assign_stmt(vname, elem_t, popped, pos));
+						commit_lvalue_assign(ctx, root_var, root_type, lv_steps, shrunk, &then_b, pos);
+						if (ret_targets.size() >= 2 && !ret_targets[1].empty()) {
+							then_b.push_back(make_assign_stmt(ret_targets[1], Type::make_bool(), make_bool(true, pos), pos));
+						}
+						std::vector<StmtPtr> else_b;
+						else_b.push_back(make_assign_stmt(vname, elem_t, make_default_expr(prog, elem_t, pos), pos));
+						if (ret_targets.size() >= 2 && !ret_targets[1].empty()) {
+							else_b.push_back(make_assign_stmt(ret_targets[1], Type::make_bool(), make_bool(false, pos), pos));
+						}
+						stmts->push_back(make_branch_stmt(has_elem, then_b, else_b, pos));
+						if (single_ret_out) *single_ret_out = make_var(vname, elem_t, pos);
+						return true;
+					} else {
+						if (!ctx->in_contract) {
+							stmts->push_back(make_assert_stmt(
+								OB_SLICE_BOUNDS,
+								ctx->fn ? ctx->fn->name : "",
+								"pop from non-empty dynamic array",
+								make_binary(BOP_SGT, old_len, zero, Type::make_bool(), false, pos),
+								pos
+							));
+						}
+						std::string vname = (ret_targets.size() >= 1 && !ret_targets[0].empty()) ? ret_targets[0] : fresh_tmp("pop");
+						if (ctx->local_vars.count(vname) == 0) ctx->local_vars[vname] = elem_t;
+						stmts->push_back(make_assign_stmt(vname, elem_t, popped, pos));
+						commit_lvalue_assign(ctx, root_var, root_type, lv_steps, shrunk, stmts, pos);
+						if (single_ret_out) *single_ret_out = make_var(vname, elem_t, pos);
+						return true;
+					}
+				}
+			}
+		}
+
+		if (is_runtime_or_builtin &&
+		    (ast_name == "ordered_remove" || ast_name == "unordered_remove" ||
+		     ent_name == "ordered_remove" || ent_name == "unordered_remove")) {
+			if (call_node->CallExpr.args.count >= 2 && stmts != nullptr) {
+				::Ast *target_arg = ::unparen_expr(call_node->CallExpr.args[0]);
+				bool had_addr_of = false;
+				if (target_arg != nullptr && target_arg->kind == ::Ast_UnaryExpr && target_arg->UnaryExpr.op.kind == ::Token_And) {
+					target_arg = ::unparen_expr(target_arg->UnaryExpr.expr);
+					had_addr_of = true;
+				}
+				std::string root_var;
+				Type root_type;
+				std::vector<LValueStep> lv_steps;
+				ExprPtr dyn_e;
+				if (target_arg != nullptr && decompose_lvalue(ctx, target_arg, &root_var, &root_type, &lv_steps, &dyn_e, stmts, !had_addr_of)) {
+					const Type &udyn = unwrap_ref(dyn_e->type);
+					ExprPtr idx_e = widen_index_to_bv64(lower_expr(ctx, call_node->CallExpr.args[1], nullptr, stmts), pos);
+					ExprPtr old_len = make_slice_len(dyn_e, pos);
+					ExprPtr zero = make_bv(0, 0, 64, true, pos);
+					if (!ctx->in_contract) {
+						stmts->push_back(make_assert_stmt(
+							OB_SLICE_BOUNDS,
+							ctx->fn ? ctx->fn->name : "",
+							"remove index in bounds",
+							conjoin(make_binary(BOP_SGE, idx_e, zero, Type::make_bool(), false, pos),
+							        make_binary(BOP_SLT, idx_e, old_len, Type::make_bool(), false, pos), pos),
+							pos
+						));
+					}
+					std::string nv = fresh_tmp("rem");
+					ctx->local_vars[nv] = udyn;
+					stmts->push_back(make_havoc_stmt(nv, udyn, pos));
+					ExprPtr new_len = make_binary(BOP_SUB, old_len, make_bv(0, 1, 64, true, pos), Type::make_bv(64, true), true, pos);
+					stmts->push_back(make_assume_stmt(make_binary(BOP_EQ, make_slice_len(make_var(nv, udyn, pos), pos), new_len, Type::make_bool(), false, pos), pos));
+					commit_lvalue_assign(ctx, root_var, root_type, lv_steps, make_var(nv, udyn, pos), stmts, pos);
+				}
+			}
+			if (single_ret_out) *single_ret_out = make_unit_lit(pos);
+			return true;
+		}
+
+		if (is_runtime_or_builtin &&
+		    (ast_name == "inject_at" || ent_name == "inject_at_elem" || ent_name == "inject_at_elems")) {
+			if (call_node->CallExpr.args.count >= 3 && stmts != nullptr) {
+				::Ast *target_arg = ::unparen_expr(call_node->CallExpr.args[0]);
+				bool had_addr_of = false;
+				if (target_arg != nullptr && target_arg->kind == ::Ast_UnaryExpr && target_arg->UnaryExpr.op.kind == ::Token_And) {
+					target_arg = ::unparen_expr(target_arg->UnaryExpr.expr);
+					had_addr_of = true;
+				}
+				std::string root_var;
+				Type root_type;
+				std::vector<LValueStep> lv_steps;
+				ExprPtr dyn_e;
+				if (target_arg != nullptr && decompose_lvalue(ctx, target_arg, &root_var, &root_type, &lv_steps, &dyn_e, stmts, !had_addr_of)) {
+					const Type &udyn = unwrap_ref(dyn_e->type);
+					ExprPtr idx_e = widen_index_to_bv64(lower_expr(ctx, call_node->CallExpr.args[1], nullptr, stmts), pos);
+					(void)lower_expr(ctx, call_node->CallExpr.args[2], udyn.elem ? udyn.elem.get() : nullptr, stmts);
+					ExprPtr old_len = make_slice_len(dyn_e, pos);
+					ExprPtr zero = make_bv(0, 0, 64, true, pos);
+					if (!ctx->in_contract) {
+						stmts->push_back(make_assert_stmt(
+							OB_SLICE_BOUNDS,
+							ctx->fn ? ctx->fn->name : "",
+							"inject_at index in bounds",
+							conjoin(make_binary(BOP_SGE, idx_e, zero, Type::make_bool(), false, pos),
+							        make_binary(BOP_SLE, idx_e, old_len, Type::make_bool(), false, pos), pos),
+							pos
+						));
+					}
+					std::string nv = fresh_tmp("inj");
+					ctx->local_vars[nv] = udyn;
+					stmts->push_back(make_havoc_stmt(nv, udyn, pos));
+					ExprPtr new_len = make_binary(BOP_ADD, old_len, make_bv(0, 1, 64, true, pos), Type::make_bv(64, true), true, pos);
+					stmts->push_back(make_assume_stmt(make_binary(BOP_EQ, make_slice_len(make_var(nv, udyn, pos), pos), new_len, Type::make_bool(), false, pos), pos));
+					commit_lvalue_assign(ctx, root_var, root_type, lv_steps, make_var(nv, udyn, pos), stmts, pos);
+				}
+			}
+			::Type *call_ot = ::type_of_expr(call_node);
+			Type ret_t = (call_ot != nullptr && call_ot->kind != ::Type_Invalid) ? lower_type(call_ot, pos) : Type::make_bool();
+			if (stmts != nullptr && ret_targets.size() >= 1 && !ret_targets[0].empty()) {
+				stmts->push_back(make_assign_stmt(ret_targets[0], ret_t, make_default_expr(prog, ret_t, pos), pos));
+			}
+			if (single_ret_out) *single_ret_out = make_default_expr(prog, ret_t, pos);
+			return true;
+		}
+
+		if (is_runtime_or_builtin &&
+		    (ast_name == "copy" || ent_name == "copy_slice" || ent_name == "copy_from_string")) {
+			if (call_node->CallExpr.args.count >= 2 && stmts != nullptr) {
+				::Ast *dst_arg = ::unparen_expr(call_node->CallExpr.args[0]);
+				ExprPtr dst_e = lower_expr(ctx, dst_arg, nullptr, stmts);
+				ExprPtr src_e = lower_expr(ctx, call_node->CallExpr.args[1], nullptr, stmts);
+				ExprPtr dlen = make_slice_len(dst_e, pos);
+				ExprPtr slen = make_slice_len(src_e, pos);
+				ExprPtr n_e = make_ite(make_binary(BOP_SLT, dlen, slen, Type::make_bool(), false, pos), dlen, slen, pos);
+				std::string root_var;
+				Type root_type;
+				std::vector<LValueStep> lv_steps;
+				ExprPtr lv_read;
+				bool prev_sup = suppress_errors;
+				suppress_errors = true;
+				bool can_lv = decompose_lvalue(ctx, dst_arg, &root_var, &root_type, &lv_steps, &lv_read, stmts, false);
+				suppress_errors = prev_sup;
+				if (can_lv) {
+					const Type &udst = unwrap_ref(lv_read->type);
+					std::string nv = fresh_tmp("copy_dst");
+					ctx->local_vars[nv] = udst;
+					stmts->push_back(make_havoc_stmt(nv, udst, pos));
+					stmts->push_back(make_assume_stmt(make_binary(BOP_EQ, make_slice_len(make_var(nv, udst, pos), pos), dlen, Type::make_bool(), false, pos), pos));
+					commit_lvalue_assign(ctx, root_var, root_type, lv_steps, make_var(nv, udst, pos), stmts, pos);
+				}
+				Type ret_t = Type::make_bv(target_int_bits(), true);
+				ExprPtr n_ret = coerce_to_type(n_e, ret_t, pos);
+				if (ret_targets.size() >= 1 && !ret_targets[0].empty()) {
+					stmts->push_back(make_assign_stmt(ret_targets[0], ret_t, n_ret, pos));
+				}
+				if (single_ret_out) *single_ret_out = n_ret;
+				return true;
+			}
+		}
+
+		if (is_runtime_or_builtin && (ast_name == "new" || ent_name == "new")) {
+			::Type *call_ot = ::type_of_expr(call_node);
+			::Type *first_t = call_ot;
+			if (call_ot != nullptr && call_ot->kind == ::Type_Tuple && call_ot->Tuple.variables.count >= 1) {
+				first_t = call_ot->Tuple.variables[0]->type;
+			}
+			Type pt = (first_t != nullptr && first_t->kind != ::Type_Invalid) ? lower_type(first_t, pos) : Type::make_unit();
+			ExprPtr def_v = make_default_expr(prog, unwrap_ref(pt), pos);
+			if (stmts != nullptr && ret_targets.size() >= 1 && !ret_targets[0].empty()) {
+				stmts->push_back(make_assign_stmt(ret_targets[0], pt, def_v, pos));
+			}
+			if (stmts != nullptr && ret_targets.size() >= 2 && !ret_targets[1].empty() &&
+			    call_ot != nullptr && call_ot->kind == ::Type_Tuple && call_ot->Tuple.variables.count >= 2) {
+				Type err_t = lower_type(call_ot->Tuple.variables[1]->type, pos);
+				stmts->push_back(make_assign_stmt(ret_targets[1], err_t, make_default_expr(prog, err_t, pos), pos));
+			}
+			if (single_ret_out) *single_ret_out = def_v;
+			return true;
 		}
 
 		if ((ent_pkg == "log" || pkg_alias == "log" || is_runtime_or_builtin) &&
@@ -3063,6 +3716,125 @@ struct Lowerer {
 			}
 			break;
 		}
+		case ::BuiltinProc_align_of: {
+			if (args.count >= 1) {
+				::Type *ot = (args[0]->tav.mode == ::Addressing_Type) ? args[0]->tav.type : ::type_of_expr(args[0]);
+				int64_t al = ot ? ::type_align_of(ot) : 1;
+				return make_bv(0, (uint64_t)al, bv_width_of(res_t), bv_signed_of(res_t), pos);
+			}
+			break;
+		}
+		case ::BuiltinProc_offset_of:
+		case ::BuiltinProc_offset_of_by_string:
+		case ::BuiltinProc_typeid_of: {
+			ExprPtr a = std::make_shared<Expr>();
+			a->kind = EX_ANY;
+			a->type = res_t;
+			a->pos = pos;
+			return a;
+		}
+		case ::BuiltinProc_raw_data: {
+			if (args.count >= 1) {
+				ExprPtr a = lower_expr(ctx, args[0], nullptr, stmts);
+				return coerce_to_type(a, res_t, pos);
+			}
+			break;
+		}
+		case ::BuiltinProc_reverse_bits: {
+			if (args.count < 1) break;
+			ExprPtr a = lower_expr(ctx, args[0], nullptr, stmts);
+			return make_unary(UOP_BITREV, a, res_t, pos);
+		}
+		case ::BuiltinProc_byte_swap: {
+			if (args.count < 1) break;
+			ExprPtr a = lower_expr(ctx, args[0], nullptr, stmts);
+			return make_unary(UOP_BSWAP, a, res_t, pos);
+		}
+		case ::BuiltinProc_fused_mul_add: {
+			if (args.count < 3) break;
+			ExprPtr a = lower_expr(ctx, args[0], &res_t, stmts);
+			ExprPtr b = lower_expr(ctx, args[1], &res_t, stmts);
+			ExprPtr c = lower_expr(ctx, args[2], &res_t, stmts);
+			return make_binary(BOP_ADD, make_binary(BOP_MUL, a, b, res_t, true, pos), c, res_t, true, pos);
+		}
+		case ::BuiltinProc_atomic_load:
+		case ::BuiltinProc_atomic_load_explicit: {
+			if (args.count >= 1) {
+				(void)lower_expr(ctx, args[0], nullptr, stmts);
+			}
+			ExprPtr a = std::make_shared<Expr>();
+			a->kind = EX_ANY;
+			a->type = res_t;
+			a->pos = pos;
+			return a;
+		}
+		case ::BuiltinProc_atomic_store:
+		case ::BuiltinProc_atomic_store_explicit: {
+			if (args.count >= 2 && stmts != nullptr) {
+				ExprPtr val = lower_expr(ctx, args[1], nullptr, stmts);
+				::Ast *target_arg = ::unparen_expr(args[0]);
+				bool had_addr = false;
+				if (target_arg != nullptr && target_arg->kind == ::Ast_UnaryExpr && target_arg->UnaryExpr.op.kind == ::Token_And) {
+					target_arg = ::unparen_expr(target_arg->UnaryExpr.expr);
+					had_addr = true;
+				}
+				std::string rv; Type rt; std::vector<LValueStep> steps; ExprPtr lr;
+				bool prev_sup = suppress_errors;
+				suppress_errors = true;
+				bool ok = target_arg != nullptr && decompose_lvalue(ctx, target_arg, &rv, &rt, &steps, &lr, stmts, !had_addr);
+				suppress_errors = prev_sup;
+				if (ok) {
+					commit_lvalue_assign(ctx, rv, rt, steps, coerce_to_type(val, lr->type, pos), stmts, pos);
+				}
+			}
+			return make_unit_lit(pos);
+		}
+		case ::BuiltinProc_atomic_add:
+		case ::BuiltinProc_atomic_add_explicit:
+		case ::BuiltinProc_atomic_sub:
+		case ::BuiltinProc_atomic_sub_explicit:
+		case ::BuiltinProc_atomic_and:
+		case ::BuiltinProc_atomic_and_explicit:
+		case ::BuiltinProc_atomic_nand:
+		case ::BuiltinProc_atomic_nand_explicit:
+		case ::BuiltinProc_atomic_or:
+		case ::BuiltinProc_atomic_or_explicit:
+		case ::BuiltinProc_atomic_xor:
+		case ::BuiltinProc_atomic_xor_explicit:
+		case ::BuiltinProc_atomic_exchange:
+		case ::BuiltinProc_atomic_exchange_explicit:
+		case ::BuiltinProc_atomic_compare_exchange_strong:
+		case ::BuiltinProc_atomic_compare_exchange_strong_explicit:
+		case ::BuiltinProc_atomic_compare_exchange_weak:
+		case ::BuiltinProc_atomic_compare_exchange_weak_explicit: {
+			if (args.count >= 1 && stmts != nullptr) {
+				::Ast *target_arg = ::unparen_expr(args[0]);
+				bool had_addr = false;
+				if (target_arg != nullptr && target_arg->kind == ::Ast_UnaryExpr && target_arg->UnaryExpr.op.kind == ::Token_And) {
+					target_arg = ::unparen_expr(target_arg->UnaryExpr.expr);
+					had_addr = true;
+				}
+				std::string rv; Type rt; std::vector<LValueStep> steps; ExprPtr lr;
+				bool prev_sup = suppress_errors;
+				suppress_errors = true;
+				bool ok = target_arg != nullptr && decompose_lvalue(ctx, target_arg, &rv, &rt, &steps, &lr, stmts, !had_addr);
+				suppress_errors = prev_sup;
+				if (ok) {
+					std::string hv = fresh_tmp("atomic");
+					ctx->local_vars[hv] = lr->type;
+					stmts->push_back(make_havoc_stmt(hv, lr->type, pos));
+					commit_lvalue_assign(ctx, rv, rt, steps, make_var(hv, lr->type, pos), stmts, pos);
+				}
+			}
+			ExprPtr a = std::make_shared<Expr>();
+			a->kind = EX_ANY;
+			a->type = res_t;
+			a->pos = pos;
+			return a;
+		}
+		case ::BuiltinProc_atomic_thread_fence:
+		case ::BuiltinProc_atomic_signal_fence:
+			return make_unit_lit(pos);
 		case ::BuiltinProc_count_leading_zeros: {
 			if (args.count < 1) break;
 			ExprPtr a = lower_expr(ctx, args[0], nullptr, stmts);
@@ -3435,6 +4207,33 @@ struct Lowerer {
 
 		::Entity *callee = ::entity_of_node(proc_ast);
 		if (callee == nullptr || callee->kind != ::Entity_Procedure) {
+			::Type *pt = ::type_of_expr(proc_ast);
+			::Type *pbt = pt != nullptr ? ::base_type(pt) : nullptr;
+			if (pbt != nullptr && pbt->kind == ::Type_Proc) {
+				for (isize i = 0; i < node->CallExpr.args.count; i++) {
+					::Ast *arg = node->CallExpr.args[i];
+					if (arg->kind == ::Ast_FieldValue) arg = arg->FieldValue.value;
+					if (arg != nullptr && arg->tav.mode == ::Addressing_Type) continue;
+					ExprPtr ae = lower_expr(ctx, arg, nullptr, stmts);
+					::Type *aot = ::type_of_expr(arg);
+					::Type *abt = aot != nullptr ? ::base_type(aot) : nullptr;
+					if (abt != nullptr && abt->kind == ::Type_Pointer && stmts != nullptr) {
+						PtrArgTarget tgt = extract_ptr_arg_target(ctx, arg, ae, stmts, pos, false);
+						if (!tgt.root_var.empty() && tgt.root_var != "<ambiguous>" && ctx->local_vars.count(tgt.root_var) > 0) {
+							stmts->push_back(make_havoc_stmt(tgt.root_var, unwrap_ref(ctx->local_vars[tgt.root_var]), pos));
+						}
+					}
+				}
+				::Type *res_ot = ::type_of_expr(node);
+				Type res_t = (res_ot != nullptr && res_ot->kind != ::Type_Invalid && res_ot->kind != ::Type_Tuple)
+					? lower_type(res_ot, pos)
+					: (expected_t ? *expected_t : Type::make_unit());
+				if (res_t.kind == TY_UNIT) return make_unit_lit(pos);
+				std::string rv = fresh_tmp("icall");
+				ctx->local_vars[rv] = res_t;
+				if (stmts != nullptr) stmts->push_back(make_havoc_stmt(rv, res_t, pos));
+				return make_var(rv, res_t, pos);
+			}
 			report_error(pos, "unsupported call target in verification lowering");
 			return make_unit_lit(pos);
 		}
@@ -3655,7 +4454,11 @@ struct Lowerer {
 		SourcePos pos = make_ast_pos(node);
 		ExprPtr base = lower_expr(ctx, node->TypeAssertion.expr, nullptr, stmts);
 		const Type &bt = unwrap_ref(base->type);
-		Type dst = lower_type(::type_of_expr(node), pos);
+		::Type *ot = ::type_of_expr(node);
+		if (ot != nullptr && ot->kind == ::Type_Tuple && ot->Tuple.variables.count >= 1) {
+			ot = ot->Tuple.variables[0]->type;
+		}
+		Type dst = lower_type(ot, pos);
 		if (bt.kind == TY_UNION) {
 			const UnionDef *udef = prog->find_union(bt.name);
 			int tag = -1;
@@ -3665,6 +4468,10 @@ struct Lowerer {
 						tag = (int)i;
 						break;
 					}
+				}
+				if (tag < 0 && udef->variants.size() == 2 && udef->variants[0].kind == TY_UNIT) {
+					tag = 1;
+					dst = udef->variants[1];
 				}
 			}
 			if (tag >= 0) {
@@ -3681,8 +4488,336 @@ struct Lowerer {
 				return make_union_get(base, tag, dst, pos);
 			}
 		}
+		if (bt.kind == TY_BV && dst.kind != TY_UNIT) {
+			ExprPtr a = std::make_shared<Expr>();
+			a->kind = EX_ANY;
+			a->type = dst;
+			a->pos = pos;
+			return a;
+		}
 		report_error(pos, "unsupported type assertion in verification lowering");
 		return make_unit_lit(pos);
+	}
+
+	void emit_defers_down_to(FuncCtx *ctx, size_t min_depth, std::vector<StmtPtr> *out) {
+		if (ctx->in_defer || out == nullptr) return;
+		ctx->in_defer = true;
+		bool prev_emitted = ctx->emitted_branch_flag;
+		for (size_t s = ctx->defer_scopes.size(); s > min_depth; s--) {
+			const std::vector<::Ast *> &scope = ctx->defer_scopes[s - 1];
+			for (size_t j = scope.size(); j > 0; j--) {
+				lower_stmt(ctx, scope[j - 1], out);
+			}
+		}
+		ctx->emitted_branch_flag = prev_emitted;
+		ctx->in_defer = false;
+	}
+
+	ExprPtr make_or_fail_cond(const ExprPtr &status, bool is_bool_ok, const SourcePos &pos) {
+		if (!status) return make_bool(false, pos);
+		const Type &st = unwrap_ref(status->type);
+		if (is_bool_ok || st.kind == TY_BOOL) {
+			return make_unary(UOP_NOT, status, Type::make_bool(), pos);
+		}
+		if (st.kind == TY_UNION) {
+			ExprPtr tag_e = make_union_tag(status, pos);
+			return make_binary(BOP_NE, tag_e, make_bv(0, 0, 32, false, pos), Type::make_bool(), false, pos);
+		}
+		if (is_bv_like(st)) {
+			return make_binary(BOP_NE, status, make_bv(0, 0, bv_width_of(st), bv_signed_of(st), pos), Type::make_bool(), false, pos);
+		}
+		ExprPtr a = std::make_shared<Expr>();
+		a->kind = EX_ANY;
+		a->type = Type::make_bool();
+		a->pos = pos;
+		return a;
+	}
+
+	void lower_or_inner(
+		FuncCtx *ctx,
+		::Ast *inner_node,
+		::Type *outer_result_odin_t,
+		std::vector<ExprPtr> *out_vals,
+		ExprPtr *out_status,
+		bool *out_is_bool_ok,
+		std::vector<StmtPtr> *stmts,
+		const SourcePos &pos
+	) {
+		::Ast *u = ::unparen_expr(inner_node);
+		*out_is_bool_ok = false;
+		if (u == nullptr) {
+			*out_status = make_bool(false, pos);
+			*out_is_bool_ok = true;
+			return;
+		}
+		if (u->kind == ::Ast_IndexExpr) {
+			ExprPtr base = lower_expr(ctx, u->IndexExpr.expr, nullptr, stmts);
+			const Type &bt = unwrap_ref(base->type);
+			if (bt.kind == TY_MAP && bt.elem) {
+				ExprPtr key = lower_expr(ctx, u->IndexExpr.index, bt.key ? bt.key.get() : nullptr, stmts);
+				if (bt.key) key = coerce_to_type(key, *bt.key, pos);
+				out_vals->push_back(make_map_get(base, key, *bt.elem, pos));
+				*out_status = make_map_has(base, key, pos);
+				*out_is_bool_ok = true;
+				return;
+			}
+		}
+		if (u->kind == ::Ast_TypeAssertion) {
+			ExprPtr base = lower_expr(ctx, u->TypeAssertion.expr, nullptr, stmts);
+			const Type &bt = unwrap_ref(base->type);
+			::Type *ta_ot = outer_result_odin_t;
+			if (ta_ot == nullptr && u->TypeAssertion.type != nullptr && u->TypeAssertion.type->tav.mode == ::Addressing_Type) {
+				ta_ot = u->TypeAssertion.type->tav.type;
+			}
+			if (ta_ot == nullptr) {
+				::Type *not_t = ::type_of_expr(u);
+				if (not_t != nullptr && not_t->kind == ::Type_Tuple && not_t->Tuple.variables.count >= 1) {
+					ta_ot = not_t->Tuple.variables[0]->type;
+				} else {
+					ta_ot = not_t;
+				}
+			}
+			Type dst = lower_type(ta_ot, pos);
+			if (bt.kind == TY_UNION) {
+				const UnionDef *udef = prog->find_union(bt.name);
+				int tag = -1;
+				if (udef) {
+					for (size_t i = 0; i < udef->variants.size(); i++) {
+						if (udef->variants[i].equals(dst)) {
+							tag = (int)i;
+							break;
+						}
+					}
+					if (tag < 0 && udef->variants.size() == 2 && udef->variants[0].kind == TY_UNIT) {
+						tag = 1;
+						dst = udef->variants[1];
+					}
+				}
+				if (tag >= 0) {
+					ExprPtr tag_e = make_union_tag(base, pos);
+					ExprPtr ok_e = make_binary(BOP_EQ, tag_e, make_bv(0, (uint64_t)tag, 32, false, pos), Type::make_bool(), false, pos);
+					ExprPtr val_e = make_ite(ok_e, make_union_get(base, tag, dst, pos), make_default_expr(prog, dst, pos), pos);
+					out_vals->push_back(val_e);
+					*out_status = ok_e;
+					*out_is_bool_ok = true;
+					return;
+				}
+			}
+			ExprPtr any_v = std::make_shared<Expr>();
+			any_v->kind = EX_ANY;
+			any_v->type = dst;
+			any_v->pos = pos;
+			ExprPtr any_ok = std::make_shared<Expr>();
+			any_ok->kind = EX_ANY;
+			any_ok->type = Type::make_bool();
+			any_ok->pos = pos;
+			out_vals->push_back(any_v);
+			*out_status = any_ok;
+			*out_is_bool_ok = true;
+			return;
+		}
+
+		::Type *inner_ot = ::type_of_expr(u);
+		if (u->kind == ::Ast_CallExpr && inner_ot != nullptr && inner_ot->kind == ::Type_Tuple && inner_ot->Tuple.variables.count >= 2) {
+			isize n = inner_ot->Tuple.variables.count;
+			std::vector<std::string> tnames;
+			std::vector<Type> ttypes;
+			for (isize i = 0; i < n; i++) {
+				std::string tn = fresh_tmp("or");
+				Type tt = lower_type(inner_ot->Tuple.variables[i]->type, pos);
+				ctx->local_vars[tn] = tt;
+				tnames.push_back(tn);
+				ttypes.push_back(tt);
+			}
+			lower_multi_return_call(ctx, u, tnames, ttypes, stmts);
+			for (isize i = 0; i < n - 1; i++) {
+				out_vals->push_back(make_var(tnames[(size_t)i], ttypes[(size_t)i], pos));
+			}
+			*out_status = make_var(tnames[(size_t)(n - 1)], ttypes[(size_t)(n - 1)], pos);
+			*out_is_bool_ok = ::is_type_boolean(inner_ot->Tuple.variables[n - 1]->type);
+			return;
+		}
+
+		ExprPtr single = lower_expr(ctx, u, nullptr, stmts);
+		const Type &st = unwrap_ref(single->type);
+		if (st.kind == TY_UNION && outer_result_odin_t != nullptr && outer_result_odin_t->kind != ::Type_Invalid) {
+			const UnionDef *udef = prog->find_union(st.name);
+			if (udef && udef->variants.size() == 2 && udef->variants[0].kind == TY_UNIT) {
+				Type want = lower_type(outer_result_odin_t, pos);
+				if (udef->variants[1].equals(want)) {
+					ExprPtr tag_e = make_union_tag(single, pos);
+					ExprPtr ok_e = make_binary(BOP_EQ, tag_e, make_bv(0, 1, 32, false, pos), Type::make_bool(), false, pos);
+					ExprPtr val_e = make_ite(ok_e, make_union_get(single, 1, udef->variants[1], pos), make_default_expr(prog, udef->variants[1], pos), pos);
+					out_vals->push_back(val_e);
+					*out_status = ok_e;
+					*out_is_bool_ok = true;
+					return;
+				}
+			}
+		}
+		*out_status = single;
+		*out_is_bool_ok = (inner_ot != nullptr && ::is_type_boolean(inner_ot)) || (st.kind == TY_BOOL);
+	}
+
+	void lower_or_return_multi(
+		FuncCtx *ctx,
+		::Ast *or_node,
+		const std::vector<std::string> &target_names,
+		const std::vector<Type> &target_types,
+		std::vector<StmtPtr> *stmts
+	) {
+		SourcePos pos = make_ast_pos(or_node);
+		::Type *outer_ot = ::type_of_expr(or_node);
+		std::vector<ExprPtr> vals;
+		ExprPtr status;
+		bool is_bool_ok = false;
+		lower_or_inner(ctx, or_node->OrReturnExpr.expr, outer_ot, &vals, &status, &is_bool_ok, stmts, pos);
+
+		ExprPtr fail_cond = make_or_fail_cond(status, is_bool_ok, pos);
+		if (stmts != nullptr) {
+			std::vector<StmtPtr> early_ret;
+			Func *fn = ctx->fn;
+			if (fn != nullptr && !fn->returns.empty()) {
+				const Param &last_ret = fn->returns.back();
+				ExprPtr coerced_err = coerce_to_type(status, last_ret.type, pos);
+				if (last_ret.refinement) {
+					emit_refinement_check(ctx, last_ret.refinement, last_ret.name, coerced_err, "return refinement for " + last_ret.name, &early_ret, pos);
+				}
+				early_ret.push_back(make_assign_stmt(last_ret.name, last_ret.type, coerced_err, pos));
+				for (size_t i = 0; i + 1 < fn->returns.size(); i++) {
+					if (fn->returns[i].refinement) {
+						ExprPtr rv = make_var(fn->returns[i].name, fn->returns[i].type, pos);
+						emit_refinement_check(ctx, fn->returns[i].refinement, fn->returns[i].name, rv, "return refinement for " + fn->returns[i].name, &early_ret, pos);
+					}
+				}
+			}
+			emit_defers_down_to(ctx, 0, &early_ret);
+			StmtPtr ret_s = std::make_shared<Stmt>();
+			ret_s->kind = ST_RETURN;
+			ret_s->pos = pos;
+			if (fn != nullptr && fn->returns.size() == 1) {
+				ret_s->expr = make_var(fn->returns[0].name, fn->returns[0].type, pos);
+			}
+			early_ret.push_back(ret_s);
+			stmts->push_back(make_branch_stmt(fail_cond, early_ret, std::vector<StmtPtr>(), pos));
+
+			for (size_t i = 0; i < target_names.size() && i < vals.size(); i++) {
+				if (target_names[i].empty()) continue;
+				Type tt = i < target_types.size() ? target_types[i] : vals[i]->type;
+				stmts->push_back(make_assign_stmt(target_names[i], tt, coerce_to_type(vals[i], tt, pos), pos));
+			}
+		}
+	}
+
+	ExprPtr lower_or_return_expr(FuncCtx *ctx, ::Ast *or_node, const Type *expected_t, std::vector<StmtPtr> *stmts) {
+		SourcePos pos = make_ast_pos(or_node);
+		::Type *outer_ot = ::type_of_expr(or_node);
+		Type res_t = (outer_ot != nullptr && outer_ot->kind != ::Type_Invalid && outer_ot->kind != ::Type_Tuple)
+			? lower_type(outer_ot, pos)
+			: (expected_t ? *expected_t : Type::make_unit());
+		if (res_t.kind == TY_UNIT) {
+			lower_or_return_multi(ctx, or_node, std::vector<std::string>(), std::vector<Type>(), stmts);
+			return make_unit_lit(pos);
+		}
+		std::string tn = fresh_tmp("or_val");
+		ctx->local_vars[tn] = res_t;
+		lower_or_return_multi(ctx, or_node, {tn}, {res_t}, stmts);
+		return make_var(tn, res_t, pos);
+	}
+
+	ExprPtr lower_or_else_expr(FuncCtx *ctx, ::Ast *oe_node, const Type *expected_t, std::vector<StmtPtr> *stmts) {
+		SourcePos pos = make_ast_pos(oe_node);
+		::Type *outer_ot = ::type_of_expr(oe_node);
+		Type res_t = (outer_ot != nullptr && outer_ot->kind != ::Type_Invalid)
+			? lower_type(outer_ot, pos)
+			: (expected_t ? *expected_t : Type::make_unit());
+		std::vector<ExprPtr> vals;
+		ExprPtr status;
+		bool is_bool_ok = false;
+		lower_or_inner(ctx, oe_node->OrElseExpr.x, outer_ot, &vals, &status, &is_bool_ok, stmts, pos);
+		ExprPtr fail_cond = make_or_fail_cond(status, is_bool_ok, pos);
+		ExprPtr ok_val = !vals.empty() ? coerce_to_type(vals[0], res_t, pos) : make_default_expr(prog, res_t, pos);
+
+		if (stmts == nullptr || ctx->in_contract) {
+			ExprPtr fb = coerce_to_type(lower_expr(ctx, oe_node->OrElseExpr.y, &res_t, stmts), res_t, pos);
+			return make_ite(fail_cond, fb, ok_val, pos);
+		}
+		std::string rn = fresh_tmp("or_else");
+		ctx->local_vars[rn] = res_t;
+		std::vector<StmtPtr> fail_b;
+		ExprPtr fb = coerce_to_type(lower_expr(ctx, oe_node->OrElseExpr.y, &res_t, &fail_b), res_t, pos);
+		fail_b.push_back(make_assign_stmt(rn, res_t, fb, pos));
+		std::vector<StmtPtr> ok_b;
+		ok_b.push_back(make_assign_stmt(rn, res_t, ok_val, pos));
+		stmts->push_back(make_branch_stmt(fail_cond, fail_b, ok_b, pos));
+		return make_var(rn, res_t, pos);
+	}
+
+	void lower_or_branch_multi(
+		FuncCtx *ctx,
+		::Ast *ob_node,
+		const std::vector<std::string> &target_names,
+		const std::vector<Type> &target_types,
+		std::vector<StmtPtr> *stmts
+	) {
+		SourcePos pos = make_ast_pos(ob_node);
+		::Type *outer_ot = ::type_of_expr(ob_node);
+		std::vector<ExprPtr> vals;
+		ExprPtr status;
+		bool is_bool_ok = false;
+		lower_or_inner(ctx, ob_node->OrBranchExpr.expr, outer_ot, &vals, &status, &is_bool_ok, stmts, pos);
+
+		ExprPtr fail_cond = make_or_fail_cond(status, is_bool_ok, pos);
+		if (stmts != nullptr) {
+			std::vector<StmtPtr> br_stmts;
+			::TokenKind tk = ob_node->OrBranchExpr.token.kind;
+			std::string lbl = extract_label_name(ob_node->OrBranchExpr.label);
+			bool is_break = (tk == ::Token_or_break);
+			for (size_t i = ctx->control_stack.size(); i > 0; i--) {
+				const ControlTarget &ct = ctx->control_stack[i - 1];
+				bool match = is_break
+					? (lbl.empty() || ct.label == lbl)
+					: (ct.is_loop && (lbl.empty() || ct.label == lbl));
+				if (match) {
+					emit_defers_down_to(ctx, ct.defer_depth, &br_stmts);
+					if (is_break && !ct.break_flag.empty()) {
+						br_stmts.push_back(make_assign_stmt(ct.break_flag, Type::make_bool(), make_bool(true, pos), pos));
+						ctx->emitted_branch_flag = true;
+					} else if (!is_break && !ct.cont_flag.empty()) {
+						br_stmts.push_back(make_assign_stmt(ct.cont_flag, Type::make_bool(), make_bool(true, pos), pos));
+						ctx->emitted_branch_flag = true;
+					}
+					break;
+				}
+				if (!ct.break_flag.empty()) {
+					br_stmts.push_back(make_assign_stmt(ct.break_flag, Type::make_bool(), make_bool(true, pos), pos));
+					ctx->emitted_branch_flag = true;
+				}
+			}
+			std::vector<StmtPtr> ok_stmts;
+			for (size_t i = 0; i < target_names.size() && i < vals.size(); i++) {
+				if (target_names[i].empty()) continue;
+				Type tt = i < target_types.size() ? target_types[i] : vals[i]->type;
+				ok_stmts.push_back(make_assign_stmt(target_names[i], tt, coerce_to_type(vals[i], tt, pos), pos));
+			}
+			stmts->push_back(make_branch_stmt(fail_cond, br_stmts, ok_stmts, pos));
+		}
+	}
+
+	ExprPtr lower_or_branch_expr(FuncCtx *ctx, ::Ast *ob_node, const Type *expected_t, std::vector<StmtPtr> *stmts) {
+		SourcePos pos = make_ast_pos(ob_node);
+		::Type *outer_ot = ::type_of_expr(ob_node);
+		Type res_t = (outer_ot != nullptr && outer_ot->kind != ::Type_Invalid && outer_ot->kind != ::Type_Tuple)
+			? lower_type(outer_ot, pos)
+			: (expected_t ? *expected_t : Type::make_unit());
+		if (res_t.kind == TY_UNIT) {
+			lower_or_branch_multi(ctx, ob_node, std::vector<std::string>(), std::vector<Type>(), stmts);
+			return make_unit_lit(pos);
+		}
+		std::string tn = fresh_tmp("or_br");
+		ctx->local_vars[tn] = res_t;
+		lower_or_branch_multi(ctx, ob_node, {tn}, {res_t}, stmts);
+		return make_var(tn, res_t, pos);
 	}
 
 	ExprPtr build_active_guard(FuncCtx *ctx, const SourcePos &pos) {
@@ -3728,8 +4863,29 @@ struct Lowerer {
 		switch (node->kind) {
 		case ::Ast_EmptyStmt:
 			return;
-		case ::Ast_BlockStmt:
+		case ::Ast_BlockStmt: {
+			ctx->defer_scopes.push_back(std::vector<::Ast *>());
 			lower_stmt_slice(ctx, node->BlockStmt.stmts, 0, out);
+			if (!ctx->defer_scopes.empty()) {
+				std::vector<::Ast *> defers = std::move(ctx->defer_scopes.back());
+				ctx->defer_scopes.pop_back();
+				if (!defers.empty() && !ctx->in_defer) {
+					ctx->in_defer = true;
+					for (size_t j = defers.size(); j > 0; j--) {
+						lower_stmt(ctx, defers[j - 1], out);
+					}
+					ctx->in_defer = false;
+				}
+			}
+			return;
+		}
+		case ::Ast_DeferStmt:
+			if (node->DeferStmt.stmt != nullptr) {
+				if (ctx->defer_scopes.empty()) {
+					ctx->defer_scopes.push_back(std::vector<::Ast *>());
+				}
+				ctx->defer_scopes.back().push_back(node->DeferStmt.stmt);
+			}
 			return;
 		case ::Ast_ExprStmt:
 			lower_expr_stmt(ctx, node, out);
@@ -3831,6 +4987,31 @@ struct Lowerer {
 		::Ast *proc_ast = ::unparen_expr(call_node->CallExpr.proc);
 		::Entity *callee = ::entity_of_node(proc_ast);
 		if (callee == nullptr || callee->kind != ::Entity_Procedure) {
+			::Type *pt = ::type_of_expr(proc_ast);
+			::Type *pbt = pt != nullptr ? ::base_type(pt) : nullptr;
+			if (pbt != nullptr && pbt->kind == ::Type_Proc) {
+				for (isize i = 0; i < call_node->CallExpr.args.count; i++) {
+					::Ast *arg = call_node->CallExpr.args[i];
+					if (arg->kind == ::Ast_FieldValue) arg = arg->FieldValue.value;
+					if (arg != nullptr && arg->tav.mode == ::Addressing_Type) continue;
+					ExprPtr ae = lower_expr(ctx, arg, nullptr, out);
+					::Type *aot = ::type_of_expr(arg);
+					::Type *abt = aot != nullptr ? ::base_type(aot) : nullptr;
+					if (abt != nullptr && abt->kind == ::Type_Pointer && out != nullptr) {
+						PtrArgTarget tgt = extract_ptr_arg_target(ctx, arg, ae, out, pos, false);
+						if (!tgt.root_var.empty() && tgt.root_var != "<ambiguous>" && ctx->local_vars.count(tgt.root_var) > 0) {
+							out->push_back(make_havoc_stmt(tgt.root_var, unwrap_ref(ctx->local_vars[tgt.root_var]), pos));
+						}
+					}
+				}
+				for (size_t i = 0; i < target_names.size(); i++) {
+					if (!target_names[i].empty()) {
+						Type dt = i < target_types.size() ? target_types[i] : Type::make_bv(64, false);
+						out->push_back(make_havoc_stmt(target_names[i], dt, pos));
+					}
+				}
+				return;
+			}
 			report_error(pos, "unsupported multi-return call target in verification lowering");
 			return;
 		}
@@ -3921,7 +5102,15 @@ struct Lowerer {
 			if (rhs0 != nullptr && rhs0->kind == ::Ast_TypeAssertion) {
 				ExprPtr base = lower_expr(ctx, rhs0->TypeAssertion.expr, nullptr, out);
 				const Type &bt = unwrap_ref(base->type);
-				::Type *ta_ot = ::type_of_expr(rhs0->TypeAssertion.type);
+				::Type *ta_ot = nullptr;
+				if (!::is_blank_ident(vd.names[0])) {
+					::Entity *v0e = ::entity_of_node(vd.names[0]);
+					if (v0e != nullptr && v0e->type != nullptr) ta_ot = v0e->type;
+				}
+				if (ta_ot == nullptr && rhs0->TypeAssertion.type != nullptr && rhs0->TypeAssertion.type->tav.mode == ::Addressing_Type) {
+					ta_ot = rhs0->TypeAssertion.type->tav.type;
+				}
+				if (ta_ot == nullptr) ta_ot = ::type_of_expr(rhs0->TypeAssertion.type);
 				Type dst = lower_type(ta_ot, pos);
 				if (bt.kind == TY_UNION) {
 					const UnionDef *udef = prog->find_union(bt.name);
@@ -3932,6 +5121,10 @@ struct Lowerer {
 								tag = (int)i;
 								break;
 							}
+						}
+						if (tag < 0 && udef->variants.size() == 2 && udef->variants[0].kind == TY_UNIT) {
+							tag = 1;
+							dst = udef->variants[1];
 						}
 					}
 					if (tag >= 0) {
@@ -3952,12 +5145,26 @@ struct Lowerer {
 						return;
 					}
 				}
+				if (bt.kind == TY_BV && dst.kind != TY_UNIT) {
+					if (!::is_blank_ident(vd.names[0])) {
+						std::string vn0 = odin_str(vd.names[0]->Ident.token.string);
+						ctx->local_vars[vn0] = dst;
+						ctx->local_odin_types[vn0] = ta_ot;
+						out->push_back(make_havoc_stmt(vn0, dst, pos));
+					}
+					if (!::is_blank_ident(vd.names[1])) {
+						std::string vn1 = odin_str(vd.names[1]->Ident.token.string);
+						ctx->local_vars[vn1] = Type::make_bool();
+						out->push_back(make_havoc_stmt(vn1, Type::make_bool(), pos));
+					}
+					return;
+				}
 			}
 		}
 
 		if (vd.names.count > 1 && vd.values.count == 1) {
 			::Ast *rhs0 = ::unparen_expr(vd.values[0]);
-			if (rhs0 != nullptr && rhs0->kind == ::Ast_CallExpr) {
+			if (rhs0 != nullptr && (rhs0->kind == ::Ast_CallExpr || rhs0->kind == ::Ast_OrReturnExpr || rhs0->kind == ::Ast_OrBranchExpr)) {
 				std::vector<std::string> tnames;
 				std::vector<Type> ttypes;
 				for (isize i = 0; i < vd.names.count; i++) {
@@ -3975,7 +5182,13 @@ struct Lowerer {
 						ttypes.push_back(vt);
 					}
 				}
-				lower_multi_return_call(ctx, rhs0, tnames, ttypes, out);
+				if (rhs0->kind == ::Ast_CallExpr) {
+					lower_multi_return_call(ctx, rhs0, tnames, ttypes, out);
+				} else if (rhs0->kind == ::Ast_OrReturnExpr) {
+					lower_or_return_multi(ctx, rhs0, tnames, ttypes, out);
+				} else {
+					lower_or_branch_multi(ctx, rhs0, tnames, ttypes, out);
+				}
 				for (isize i = 0; i < vd.names.count; i++) {
 					if (tnames[(size_t)i].empty()) continue;
 					std::string vname = tnames[(size_t)i];
@@ -4300,11 +5513,47 @@ struct Lowerer {
 					return;
 				}
 			}
+			if (rhs0 != nullptr && rhs0->kind == ::Ast_TypeAssertion) {
+				ExprPtr base = lower_expr(ctx, rhs0->TypeAssertion.expr, nullptr, out);
+				const Type &bt = unwrap_ref(base->type);
+				::Type *ta_ot = !::is_blank_ident(as.lhs[0]) ? ::type_of_expr(as.lhs[0]) : nullptr;
+				if (ta_ot == nullptr && rhs0->TypeAssertion.type != nullptr && rhs0->TypeAssertion.type->tav.mode == ::Addressing_Type) {
+					ta_ot = rhs0->TypeAssertion.type->tav.type;
+				}
+				Type dst = lower_type(ta_ot, pos);
+				if (bt.kind == TY_UNION) {
+					const UnionDef *udef = prog->find_union(bt.name);
+					int tag = -1;
+					if (udef) {
+						for (size_t i = 0; i < udef->variants.size(); i++) {
+							if (udef->variants[i].equals(dst)) { tag = (int)i; break; }
+						}
+						if (tag < 0 && udef->variants.size() == 2 && udef->variants[0].kind == TY_UNIT) {
+							tag = 1;
+							dst = udef->variants[1];
+						}
+					}
+					if (tag >= 0) {
+						ExprPtr tag_e = make_union_tag(base, pos);
+						ExprPtr ok_e = make_binary(BOP_EQ, tag_e, make_bv(0, (uint64_t)tag, 32, false, pos), Type::make_bool(), false, pos);
+						ExprPtr val_e = make_ite(ok_e, make_union_get(base, tag, dst, pos), make_default_expr(prog, dst, pos), pos);
+						ExprPtr vals[2] = {val_e, ok_e};
+						for (isize i = 0; i < 2; i++) {
+							if (::is_blank_ident(as.lhs[i])) continue;
+							std::string rv; Type rt; std::vector<LValueStep> steps; ExprPtr lr;
+							if (decompose_lvalue(ctx, as.lhs[i], &rv, &rt, &steps, &lr, out)) {
+								commit_lvalue_assign(ctx, rv, rt, steps, vals[i], out, pos);
+							}
+						}
+						return;
+					}
+				}
+			}
 		}
 
 		if (op == ::Token_Eq && as.lhs.count > 1 && as.rhs.count == 1) {
 			::Ast *rhs0 = ::unparen_expr(as.rhs[0]);
-			if (rhs0 != nullptr && rhs0->kind == ::Ast_CallExpr) {
+			if (rhs0 != nullptr && (rhs0->kind == ::Ast_CallExpr || rhs0->kind == ::Ast_OrReturnExpr || rhs0->kind == ::Ast_OrBranchExpr)) {
 				std::vector<std::string> tmp_names;
 				std::vector<Type> tmp_types;
 				for (isize i = 0; i < as.lhs.count; i++) {
@@ -4319,7 +5568,13 @@ struct Lowerer {
 						tmp_types.push_back(lt);
 					}
 				}
-				lower_multi_return_call(ctx, rhs0, tmp_names, tmp_types, out);
+				if (rhs0->kind == ::Ast_CallExpr) {
+					lower_multi_return_call(ctx, rhs0, tmp_names, tmp_types, out);
+				} else if (rhs0->kind == ::Ast_OrReturnExpr) {
+					lower_or_return_multi(ctx, rhs0, tmp_names, tmp_types, out);
+				} else {
+					lower_or_branch_multi(ctx, rhs0, tmp_names, tmp_types, out);
+				}
 				for (isize i = 0; i < as.lhs.count; i++) {
 					if (::is_blank_ident(as.lhs[i])) continue;
 					std::string root_var;
@@ -4658,6 +5913,7 @@ struct Lowerer {
 		ct.label = sw_label;
 		ct.is_loop = false;
 		ct.has_break = scan.has_break;
+		ct.defer_depth = ctx->defer_scopes.size();
 		if (scan.has_break) {
 			ct.break_flag = fresh_tmp("sw_brk");
 			ctx->local_vars[ct.break_flag] = Type::make_bool();
@@ -4807,20 +6063,26 @@ struct Lowerer {
 		std::unordered_map<std::string, Type> outer_locals = ctx->local_vars;
 		std::vector<std::unordered_map<std::string, PtrArgTarget>> case_alias_maps;
 
+		::Type *union_ot = ::type_of_expr(union_ast);
+		::Type *union_bt = union_ot != nullptr ? ::base_type(union_ot) : nullptr;
+		bool is_shared_nil = (union_bt != nullptr && union_bt->kind == ::Type_Union && union_bt->Union.kind == ::UnionType_shared_nil);
+
 		std::vector<StmtPtr> current_else;
 		if (default_case != nullptr) {
 			ctx->ptr_aliases = saved_aliases;
-			bool had_bind = !bind_name.empty() && ctx->local_vars.count(bind_name) > 0;
-			Type prev_bt = had_bind ? ctx->local_vars[bind_name] : Type();
+			bool had_const = !bind_name.empty() && ctx->local_const_bindings.count(bind_name) > 0;
+			ExprPtr prev_const = had_const ? ctx->local_const_bindings[bind_name] : nullptr;
 			if (!bind_name.empty()) {
-				ctx->local_vars[bind_name] = ut;
-				current_else.push_back(make_assign_stmt(bind_name, ut, u_expr, pos));
+				std::string bvar = fresh_tmp(bind_name);
+				ctx->local_vars[bvar] = ut;
+				ctx->local_const_bindings[bind_name] = make_var(bvar, ut, pos);
+				current_else.push_back(make_assign_stmt(bvar, ut, u_expr, pos));
 			}
 			lower_stmt_slice(ctx, default_case->CaseClause.stmts, 0, &current_else);
 			case_alias_maps.push_back(ctx->ptr_aliases);
 			if (!bind_name.empty()) {
-				if (had_bind) ctx->local_vars[bind_name] = prev_bt;
-				else ctx->local_vars.erase(bind_name);
+				if (had_const) ctx->local_const_bindings[bind_name] = prev_const;
+				else ctx->local_const_bindings.erase(bind_name);
 			}
 		} else {
 			case_alias_maps.push_back(saved_aliases);
@@ -4861,22 +6123,32 @@ struct Lowerer {
 			if (!cond) cond = make_bool(false, cpos);
 
 			std::vector<StmtPtr> case_body;
-			bool had_bind = !bind_name.empty() && ctx->local_vars.count(bind_name) > 0;
-			Type prev_bt = had_bind ? ctx->local_vars[bind_name] : Type();
+			bool had_const = !bind_name.empty() && ctx->local_const_bindings.count(bind_name) > 0;
+			ExprPtr prev_const = had_const ? ctx->local_const_bindings[bind_name] : nullptr;
 			if (!bind_name.empty()) {
+				std::string bvar = fresh_tmp(bind_name);
 				if (single_tag >= 0 && single_vt.kind != TY_UNIT) {
-					ctx->local_vars[bind_name] = single_vt;
-					case_body.push_back(make_assign_stmt(bind_name, single_vt, make_union_get(u_expr, single_tag, single_vt, cpos), cpos));
+					ctx->local_vars[bvar] = single_vt;
+					ctx->local_const_bindings[bind_name] = make_var(bvar, single_vt, cpos);
+					case_body.push_back(make_assign_stmt(bvar, single_vt, make_union_get(u_expr, single_tag, single_vt, cpos), cpos));
+					if (is_shared_nil && single_vt.kind == TY_UNION) {
+						const UnionDef *inner_ud = prog->find_union(single_vt.name);
+						if (inner_ud && !inner_ud->variants.empty() && inner_ud->variants[0].kind == TY_UNIT) {
+							ExprPtr inner_tag = make_union_tag(make_var(bvar, single_vt, cpos), cpos);
+							case_body.push_back(make_assume_stmt(make_binary(BOP_NE, inner_tag, make_bv(0, 0, 32, false, cpos), Type::make_bool(), false, cpos), cpos));
+						}
+					}
 				} else {
-					ctx->local_vars[bind_name] = ut;
-					case_body.push_back(make_assign_stmt(bind_name, ut, u_expr, cpos));
+					ctx->local_vars[bvar] = ut;
+					ctx->local_const_bindings[bind_name] = make_var(bvar, ut, cpos);
+					case_body.push_back(make_assign_stmt(bvar, ut, u_expr, cpos));
 				}
 			}
 			lower_stmt_slice(ctx, cc->CaseClause.stmts, 0, &case_body);
 			case_alias_maps.push_back(ctx->ptr_aliases);
 			if (!bind_name.empty()) {
-				if (had_bind) ctx->local_vars[bind_name] = prev_bt;
-				else ctx->local_vars.erase(bind_name);
+				if (had_const) ctx->local_const_bindings[bind_name] = prev_const;
+				else ctx->local_const_bindings.erase(bind_name);
 			}
 
 			std::vector<StmtPtr> wrapped;
@@ -4934,6 +6206,7 @@ struct Lowerer {
 		ct.is_loop = true;
 		ct.has_break = scan.has_break;
 		ct.has_cont = scan.has_continue;
+		ct.defer_depth = ctx->defer_scopes.size();
 		if (ct.has_break) {
 			ct.break_flag = fresh_tmp("brk");
 			ctx->local_vars[ct.break_flag] = Type::make_bool();
@@ -5076,6 +6349,7 @@ struct Lowerer {
 		ct.is_loop = true;
 		ct.has_break = scan.has_break;
 		ct.has_cont = scan.has_continue;
+		ct.defer_depth = ctx->defer_scopes.size();
 		if (ct.has_break) {
 			ct.break_flag = fresh_tmp("brk");
 			ctx->local_vars[ct.break_flag] = Type::make_bool();
@@ -5087,6 +6361,88 @@ struct Lowerer {
 		}
 
 		bool prev_wrap = ctx->is_wrapping;
+
+		if (rexpr != nullptr && rexpr->tav.mode == ::Addressing_Type && rexpr->tav.type != nullptr) {
+			::Type *ebt = ::base_type(rexpr->tav.type);
+			if (ebt != nullptr && ebt->kind == ::Type_Enum) {
+				Type ev_type = lower_type(rexpr->tav.type, pos);
+				const EnumDef *edef = prog->find_enum(ev_type.name);
+				std::string iv_name = (rs.vals.count >= 1 && !::is_blank_ident(rs.vals[0]))
+					? odin_str(rs.vals[0]->Ident.token.string)
+					: fresh_tmp("ev");
+				ctx->local_vars[iv_name] = ev_type;
+				std::string idx_name;
+				if (rs.vals.count >= 2 && !::is_blank_ident(rs.vals[1])) {
+					idx_name = odin_str(rs.vals[1]->Ident.token.string);
+					ctx->local_vars[idx_name] = Type::make_bv(target_int_bits(), true);
+				}
+				int64_t nvars = (edef != nullptr) ? (int64_t)edef->variants.size() : 0;
+				std::string ci_name = fresh_tmp("eidx");
+				Type ci_type = Type::make_bv(64, true);
+				ctx->local_vars[ci_name] = ci_type;
+				std::vector<ExprPtr> invs;
+				std::vector<ExprPtr> decs;
+				bool loop_wrap = prev_wrap;
+				extract_loop_clauses(ctx, node, &invs, &decs, &loop_wrap);
+				ctx->is_wrapping = loop_wrap;
+				out->push_back(make_assign_stmt(ci_name, ci_type, make_bv(0, 0, 64, true, pos), pos));
+				ExprPtr ci_var = make_var(ci_name, ci_type, pos);
+				ExprPtr lim_e = make_bv(0, (uint64_t)nvars, 64, true, pos);
+				ExprPtr cond = make_binary(BOP_SLT, ci_var, lim_e, Type::make_bool(), false, pos);
+				if (ct.has_break) {
+					cond = make_binary(BOP_AND, make_unary(UOP_NOT, make_var(ct.break_flag, Type::make_bool(), pos), Type::make_bool(), pos), cond, Type::make_bool(), false, pos);
+				}
+				StmtPtr loop_s = std::make_shared<Stmt>();
+				loop_s->kind = ST_LOOP;
+				loop_s->pos = pos;
+				loop_s->expr = cond;
+				loop_s->invariants.push_back(make_binary(BOP_AND, make_binary(BOP_SGE, ci_var, make_bv(0, 0, 64, true, pos), Type::make_bool(), false, pos), make_binary(BOP_SLE, ci_var, lim_e, Type::make_bool(), false, pos), Type::make_bool(), false, pos));
+				for (size_t i = 0; i < invs.size(); i++) loop_s->invariants.push_back(invs[i]);
+				loop_s->decreases = std::move(decs);
+				if (ct.has_break) loop_s->break_var = ct.break_flag;
+				ctx->control_stack.push_back(ct);
+				bool prev_emitted = ctx->emitted_branch_flag;
+				ctx->emitted_branch_flag = false;
+				std::unordered_map<std::string, Type> outer_locals = ctx->local_vars;
+				invalidate_loop_reassigned_aliases(ctx, rs.body, nullptr);
+				std::unordered_map<std::string, PtrArgTarget> saved_aliases = ctx->ptr_aliases;
+				if (ct.has_cont) loop_s->body.push_back(make_assign_stmt(ct.cont_flag, Type::make_bool(), make_bool(false, pos), pos));
+				loop_s->body.push_back(make_havoc_stmt(iv_name, ev_type, pos));
+				if (edef && !edef->variants.empty()) {
+					ExprPtr disj;
+					ExprPtr iv_var = make_var(iv_name, ev_type, pos);
+					for (size_t vi = 0; vi < edef->variants.size(); vi++) {
+						ExprPtr eq = make_binary(BOP_EQ, iv_var, make_enum_lit(ev_type, U128(0, (uint64_t)edef->variants[vi].value), pos), Type::make_bool(), false, pos);
+						disj = disj ? make_binary(BOP_OR, disj, eq, Type::make_bool(), false, pos) : eq;
+					}
+					if (disj) loop_s->body.push_back(make_assume_stmt(disj, pos));
+				}
+				if (!idx_name.empty()) {
+					loop_s->body.push_back(make_assign_stmt(idx_name, Type::make_bv(target_int_bits(), true), coerce_to_type(ci_var, Type::make_bv(target_int_bits(), true), pos), pos));
+				}
+				lower_stmt(ctx, rs.body, &loop_s->body);
+				std::vector<StmtPtr> step_stmts;
+				step_stmts.push_back(make_assign_stmt(ci_name, ci_type, make_binary(BOP_ADD, ci_var, make_bv(0, 1, 64, true, pos), ci_type, true, pos), pos));
+				if (ct.has_break) {
+					loop_s->body.push_back(make_branch_stmt(make_unary(UOP_NOT, make_var(ct.break_flag, Type::make_bool(), pos), Type::make_bool(), pos), step_stmts, std::vector<StmtPtr>(), pos));
+				} else {
+					loop_s->body.push_back(step_stmts[0]);
+				}
+				{
+					std::vector<std::unordered_map<std::string, PtrArgTarget>> loop_branches;
+					loop_branches.push_back(saved_aliases);
+					loop_branches.push_back(ctx->ptr_aliases);
+					ctx->ptr_aliases = merge_ptr_alias_maps(saved_aliases, outer_locals, loop_branches);
+				}
+				ctx->control_stack.pop_back();
+				ctx->emitted_branch_flag = prev_emitted;
+				ctx->is_wrapping = prev_wrap;
+				std::unordered_set<std::string> seen;
+				collect_modified_vars_rec(loop_s->body, &seen, &loop_s->modified_vars);
+				out->push_back(loop_s);
+				return;
+			}
+		}
 
 		if (is_int_range) {
 			bool inclusive = (rexpr->BinaryExpr.op.kind == ::Token_RangeFull);
@@ -5191,6 +6547,151 @@ struct Lowerer {
 
 		ExprPtr coll = lower_expr(ctx, rs.expr, nullptr, out);
 		const Type &ct_coll = unwrap_ref(coll->type);
+		if (ct_coll.kind == TY_MAP && ct_coll.key && ct_coll.elem) {
+			if (coll->kind != EX_VAR) {
+				std::string cname = fresh_tmp("mcoll");
+				ctx->local_vars[cname] = ct_coll;
+				out->push_back(make_assign_stmt(cname, ct_coll, coll, pos));
+				coll = make_var(cname, ct_coll, pos);
+			}
+			std::string k_name = (rs.vals.count >= 1 && !::is_blank_ident(rs.vals[0]))
+				? odin_str(rs.vals[0]->Ident.token.string) : fresh_tmp("mk");
+			ctx->local_vars[k_name] = *ct_coll.key;
+			std::string v_name;
+			if (rs.vals.count >= 2 && !::is_blank_ident(rs.vals[1])) {
+				v_name = odin_str(rs.vals[1]->Ident.token.string);
+				ctx->local_vars[v_name] = *ct_coll.elem;
+			}
+			std::string ci_name = fresh_tmp("midx");
+			Type ci_type = Type::make_bv(64, true);
+			ctx->local_vars[ci_name] = ci_type;
+			std::vector<ExprPtr> invs;
+			std::vector<ExprPtr> decs;
+			bool loop_wrap = prev_wrap;
+			extract_loop_clauses(ctx, node, &invs, &decs, &loop_wrap);
+			ctx->is_wrapping = loop_wrap;
+			ExprPtr mlen = make_map_len(coll, pos);
+			ExprPtr ci_var = make_var(ci_name, ci_type, pos);
+			out->push_back(make_assign_stmt(ci_name, ci_type, make_bv(0, 0, 64, true, pos), pos));
+			ExprPtr cond = make_binary(BOP_SLT, ci_var, mlen, Type::make_bool(), false, pos);
+			if (ct.has_break) {
+				cond = make_binary(BOP_AND, make_unary(UOP_NOT, make_var(ct.break_flag, Type::make_bool(), pos), Type::make_bool(), pos), cond, Type::make_bool(), false, pos);
+			}
+			StmtPtr loop_s = std::make_shared<Stmt>();
+			loop_s->kind = ST_LOOP;
+			loop_s->pos = pos;
+			loop_s->expr = cond;
+			loop_s->invariants.push_back(make_binary(BOP_AND, make_binary(BOP_SGE, ci_var, make_bv(0, 0, 64, true, pos), Type::make_bool(), false, pos), make_binary(BOP_SLE, ci_var, mlen, Type::make_bool(), false, pos), Type::make_bool(), false, pos));
+			for (size_t i = 0; i < invs.size(); i++) loop_s->invariants.push_back(invs[i]);
+			loop_s->decreases = std::move(decs);
+			if (ct.has_break) loop_s->break_var = ct.break_flag;
+			ctx->control_stack.push_back(ct);
+			bool prev_emitted = ctx->emitted_branch_flag;
+			ctx->emitted_branch_flag = false;
+			std::unordered_map<std::string, Type> outer_locals = ctx->local_vars;
+			invalidate_loop_reassigned_aliases(ctx, rs.body, nullptr);
+			std::unordered_map<std::string, PtrArgTarget> saved_aliases = ctx->ptr_aliases;
+			if (ct.has_cont) loop_s->body.push_back(make_assign_stmt(ct.cont_flag, Type::make_bool(), make_bool(false, pos), pos));
+			loop_s->body.push_back(make_havoc_stmt(k_name, *ct_coll.key, pos));
+			ExprPtr k_var = make_var(k_name, *ct_coll.key, pos);
+			loop_s->body.push_back(make_assume_stmt(make_map_has(coll, k_var, pos), pos));
+			if (!v_name.empty()) {
+				loop_s->body.push_back(make_assign_stmt(v_name, *ct_coll.elem, make_map_get(coll, k_var, *ct_coll.elem, pos), pos));
+			}
+			lower_stmt(ctx, rs.body, &loop_s->body);
+			std::vector<StmtPtr> step_stmts;
+			step_stmts.push_back(make_assign_stmt(ci_name, ci_type, make_binary(BOP_ADD, ci_var, make_bv(0, 1, 64, true, pos), ci_type, true, pos), pos));
+			if (ct.has_break) {
+				loop_s->body.push_back(make_branch_stmt(make_unary(UOP_NOT, make_var(ct.break_flag, Type::make_bool(), pos), Type::make_bool(), pos), step_stmts, std::vector<StmtPtr>(), pos));
+			} else {
+				loop_s->body.push_back(step_stmts[0]);
+			}
+			{
+				std::vector<std::unordered_map<std::string, PtrArgTarget>> loop_branches;
+				loop_branches.push_back(saved_aliases);
+				loop_branches.push_back(ctx->ptr_aliases);
+				ctx->ptr_aliases = merge_ptr_alias_maps(saved_aliases, outer_locals, loop_branches);
+			}
+			ctx->control_stack.pop_back();
+			ctx->emitted_branch_flag = prev_emitted;
+			ctx->is_wrapping = prev_wrap;
+			std::unordered_set<std::string> seen;
+			collect_modified_vars_rec(loop_s->body, &seen, &loop_s->modified_vars);
+			out->push_back(loop_s);
+			return;
+		}
+		if (ct_coll.kind == TY_BIT_SET) {
+			if (coll->kind != EX_VAR) {
+				std::string cname = fresh_tmp("bscoll");
+				ctx->local_vars[cname] = ct_coll;
+				out->push_back(make_assign_stmt(cname, ct_coll, coll, pos));
+				coll = make_var(cname, ct_coll, pos);
+			}
+			Type elem_t = Type::make_bv(64, true);
+			std::string elem_name = (rs.vals.count >= 1 && !::is_blank_ident(rs.vals[0]))
+				? odin_str(rs.vals[0]->Ident.token.string) : fresh_tmp("bse");
+			if (rs.vals.count >= 1 && !::is_blank_ident(rs.vals[0])) {
+				::Entity *ve = ::entity_of_node(rs.vals[0]);
+				if (ve != nullptr && ve->type != nullptr) elem_t = lower_type(ve->type, pos);
+			}
+			ctx->local_vars[elem_name] = elem_t;
+			std::string ci_name = fresh_tmp("bsi");
+			Type ci_type = Type::make_bv(64, true);
+			ctx->local_vars[ci_name] = ci_type;
+			std::vector<ExprPtr> invs;
+			std::vector<ExprPtr> decs;
+			bool loop_wrap = prev_wrap;
+			extract_loop_clauses(ctx, node, &invs, &decs, &loop_wrap);
+			ctx->is_wrapping = loop_wrap;
+			ExprPtr lo_e = make_bv(0, (uint64_t)ct_coll.bit_set_lo, 64, true, pos);
+			ExprPtr hi_e = make_bv(0, (uint64_t)ct_coll.bit_set_hi, 64, true, pos);
+			ExprPtr ci_var = make_var(ci_name, ci_type, pos);
+			out->push_back(make_assign_stmt(ci_name, ci_type, lo_e, pos));
+			ExprPtr cond = make_binary(BOP_SLE, ci_var, hi_e, Type::make_bool(), false, pos);
+			if (ct.has_break) {
+				cond = make_binary(BOP_AND, make_unary(UOP_NOT, make_var(ct.break_flag, Type::make_bool(), pos), Type::make_bool(), pos), cond, Type::make_bool(), false, pos);
+			}
+			StmtPtr loop_s = std::make_shared<Stmt>();
+			loop_s->kind = ST_LOOP;
+			loop_s->pos = pos;
+			loop_s->expr = cond;
+			loop_s->invariants.push_back(make_binary(BOP_AND, make_binary(BOP_SGE, ci_var, lo_e, Type::make_bool(), false, pos), make_binary(BOP_SLE, ci_var, make_bv(0, (uint64_t)(ct_coll.bit_set_hi + 1), 64, true, pos), Type::make_bool(), false, pos), Type::make_bool(), false, pos));
+			for (size_t i = 0; i < invs.size(); i++) loop_s->invariants.push_back(invs[i]);
+			loop_s->decreases = std::move(decs);
+			if (ct.has_break) loop_s->break_var = ct.break_flag;
+			ctx->control_stack.push_back(ct);
+			bool prev_emitted = ctx->emitted_branch_flag;
+			ctx->emitted_branch_flag = false;
+			std::unordered_map<std::string, Type> outer_locals = ctx->local_vars;
+			invalidate_loop_reassigned_aliases(ctx, rs.body, nullptr);
+			std::unordered_map<std::string, PtrArgTarget> saved_aliases = ctx->ptr_aliases;
+			if (ct.has_cont) loop_s->body.push_back(make_assign_stmt(ct.cont_flag, Type::make_bool(), make_bool(false, pos), pos));
+			ExprPtr elem_val = coerce_to_type(ci_var, elem_t, pos);
+			std::vector<StmtPtr> in_body;
+			in_body.push_back(make_assign_stmt(elem_name, elem_t, elem_val, pos));
+			lower_stmt(ctx, rs.body, &in_body);
+			loop_s->body.push_back(make_branch_stmt(make_bitset_in(elem_val, coll, pos), in_body, std::vector<StmtPtr>(), pos));
+			std::vector<StmtPtr> step_stmts;
+			step_stmts.push_back(make_assign_stmt(ci_name, ci_type, make_binary(BOP_ADD, ci_var, make_bv(0, 1, 64, true, pos), ci_type, true, pos), pos));
+			if (ct.has_break) {
+				loop_s->body.push_back(make_branch_stmt(make_unary(UOP_NOT, make_var(ct.break_flag, Type::make_bool(), pos), Type::make_bool(), pos), step_stmts, std::vector<StmtPtr>(), pos));
+			} else {
+				loop_s->body.push_back(step_stmts[0]);
+			}
+			{
+				std::vector<std::unordered_map<std::string, PtrArgTarget>> loop_branches;
+				loop_branches.push_back(saved_aliases);
+				loop_branches.push_back(ctx->ptr_aliases);
+				ctx->ptr_aliases = merge_ptr_alias_maps(saved_aliases, outer_locals, loop_branches);
+			}
+			ctx->control_stack.pop_back();
+			ctx->emitted_branch_flag = prev_emitted;
+			ctx->is_wrapping = prev_wrap;
+			std::unordered_set<std::string> seen;
+			collect_modified_vars_rec(loop_s->body, &seen, &loop_s->modified_vars);
+			out->push_back(loop_s);
+			return;
+		}
 		if (ct_coll.kind != TY_SLICE && ct_coll.kind != TY_DYN_ARRAY && ct_coll.kind != TY_FIXED_ARRAY) {
 			report_error(pos, "unsupported range expression type in for-in loop: " + type_to_string(ct_coll));
 			ctx->is_wrapping = prev_wrap;
@@ -5227,21 +6728,35 @@ struct Lowerer {
 			: make_slice_len(coll, pos);
 		ExprPtr idx_var = make_var(idx_name, idx_type, pos);
 
-		out->push_back(make_assign_stmt(idx_name, idx_type, make_bv(0, 0, 64, true, pos), pos));
+		ExprPtr init_idx = rs.reverse
+			? make_binary(BOP_SUB, len_e, make_bv(0, 1, 64, true, pos), idx_type, true, pos)
+			: make_bv(0, 0, 64, true, pos);
+		out->push_back(make_assign_stmt(idx_name, idx_type, init_idx, pos));
 
-		ExprPtr cond = make_binary(BOP_SLT, idx_var, len_e, Type::make_bool(), false, pos);
+		ExprPtr cond = rs.reverse
+			? make_binary(BOP_SGE, idx_var, make_bv(0, 0, 64, true, pos), Type::make_bool(), false, pos)
+			: make_binary(BOP_SLT, idx_var, len_e, Type::make_bool(), false, pos);
 		if (ct.has_break) {
 			cond = make_binary(BOP_AND, make_unary(UOP_NOT, make_var(ct.break_flag, Type::make_bool(), pos), Type::make_bool(), pos), cond, Type::make_bool(), false, pos);
 		}
 
-		ExprPtr idx_inv = make_binary(
-			BOP_AND,
-			make_binary(BOP_SGE, idx_var, make_bv(0, 0, 64, true, pos), Type::make_bool(), false, pos),
-			make_binary(BOP_SLE, idx_var, len_e, Type::make_bool(), false, pos),
-			Type::make_bool(),
-			false,
-			pos
-		);
+		ExprPtr idx_inv = rs.reverse
+			? make_binary(
+				BOP_AND,
+				make_binary(BOP_SGE, idx_var, make_bv(0, (uint64_t)-1LL, 64, true, pos), Type::make_bool(), false, pos),
+				make_binary(BOP_SLT, idx_var, len_e, Type::make_bool(), false, pos),
+				Type::make_bool(),
+				false,
+				pos
+			)
+			: make_binary(
+				BOP_AND,
+				make_binary(BOP_SGE, idx_var, make_bv(0, 0, 64, true, pos), Type::make_bool(), false, pos),
+				make_binary(BOP_SLE, idx_var, len_e, Type::make_bool(), false, pos),
+				Type::make_bool(),
+				false,
+				pos
+			);
 
 		StmtPtr loop_s = std::make_shared<Stmt>();
 		loop_s->kind = ST_LOOP;
@@ -5272,7 +6787,10 @@ struct Lowerer {
 		lower_stmt(ctx, rs.body, &loop_s->body);
 
 		std::vector<StmtPtr> step_stmts;
-		step_stmts.push_back(make_assign_stmt(idx_name, idx_type, make_binary(BOP_ADD, idx_var, make_bv(0, 1, 64, true, pos), idx_type, true, pos), pos));
+		ExprPtr step_expr = rs.reverse
+			? make_binary(BOP_SUB, idx_var, make_bv(0, 1, 64, true, pos), idx_type, true, pos)
+			: make_binary(BOP_ADD, idx_var, make_bv(0, 1, 64, true, pos), idx_type, true, pos);
+		step_stmts.push_back(make_assign_stmt(idx_name, idx_type, step_expr, pos));
 		if (ct.has_break) {
 			loop_s->body.push_back(make_branch_stmt(make_unary(UOP_NOT, make_var(ct.break_flag, Type::make_bool(), pos), Type::make_bool(), pos), step_stmts, std::vector<StmtPtr>(), pos));
 		} else {
@@ -5316,6 +6834,7 @@ struct Lowerer {
 							emit_refinement_check(ctx, fn->returns[i].refinement, fn->returns[i].name, rv, "return refinement for " + fn->returns[i].name, out, pos);
 						}
 					}
+					emit_defers_down_to(ctx, 0, out);
 					StmtPtr ret_s = std::make_shared<Stmt>();
 					ret_s->kind = ST_RETURN;
 					ret_s->pos = pos;
@@ -5354,6 +6873,8 @@ struct Lowerer {
 			}
 		}
 
+		emit_defers_down_to(ctx, 0, out);
+
 		StmtPtr ret_s = std::make_shared<Stmt>();
 		ret_s->kind = ST_RETURN;
 		ret_s->pos = pos;
@@ -5373,6 +6894,7 @@ struct Lowerer {
 				const ControlTarget &ct = ctx->control_stack[i - 1];
 				bool match = lbl.empty() || ct.label == lbl;
 				if (match) {
+					emit_defers_down_to(ctx, ct.defer_depth, out);
 					if (!ct.break_flag.empty()) {
 						out->push_back(make_assign_stmt(ct.break_flag, Type::make_bool(), make_bool(true, pos), pos));
 						ctx->emitted_branch_flag = true;
@@ -5393,6 +6915,7 @@ struct Lowerer {
 				const ControlTarget &ct = ctx->control_stack[i - 1];
 				bool match = ct.is_loop && (lbl.empty() || ct.label == lbl);
 				if (match) {
+					emit_defers_down_to(ctx, ct.defer_depth, out);
 					if (!ct.cont_flag.empty()) {
 						out->push_back(make_assign_stmt(ct.cont_flag, Type::make_bool(), make_bool(true, pos), pos));
 						ctx->emitted_branch_flag = true;
@@ -5405,6 +6928,10 @@ struct Lowerer {
 				}
 			}
 			report_error(pos, "continue statement with no matching enclosing loop");
+			return;
+		}
+
+		if (tk == ::Token_fallthrough) {
 			return;
 		}
 
@@ -5620,6 +7147,99 @@ struct Lowerer {
 					for (isize k = 0; k < cc->CaseClause.stmts.count; k++) cq.push_back(cc->CaseClause.stmts[k]);
 					for (size_t k = idx; k < queue.size(); k++) cq.push_back(queue[k]);
 					ExprPtr cv = lower_spec_queue(ctx, cq, 0, env, ret_t);
+					if (!cv) return nullptr;
+					acc = make_ite(cond, cv, acc, cpos);
+				}
+				return acc;
+			}
+			case ::Ast_TypeSwitchStmt: {
+				const ::AstTypeSwitchStmt &ts = st->TypeSwitchStmt;
+				std::string bind_name;
+				::Ast *union_ast = ts.tag;
+				if (ts.tag != nullptr && ts.tag->kind == ::Ast_AssignStmt) {
+					if (ts.tag->AssignStmt.lhs.count >= 1 && ts.tag->AssignStmt.lhs[0] != nullptr &&
+					    !::is_blank_ident(ts.tag->AssignStmt.lhs[0]) && ts.tag->AssignStmt.lhs[0]->kind == ::Ast_Ident) {
+						bind_name = odin_str(ts.tag->AssignStmt.lhs[0]->Ident.token.string);
+					}
+					if (ts.tag->AssignStmt.rhs.count >= 1) {
+						union_ast = ts.tag->AssignStmt.rhs[0];
+					}
+				}
+				if (union_ast == nullptr || ts.body == nullptr || ts.body->kind != ::Ast_BlockStmt) break;
+				ExprPtr u_expr = lower_spec_expr(ctx, union_ast, nullptr, env);
+				const Type &ut = unwrap_ref(u_expr->type);
+				if (ut.kind != TY_UNION) {
+					report_error(pos, "type switch target must be a union type in spec procedure");
+					return nullptr;
+				}
+				const UnionDef *udef = prog->find_union(ut.name);
+				if (!udef) {
+					report_error(pos, "unknown union definition in spec type switch");
+					return nullptr;
+				}
+				ExprPtr tag_e = make_union_tag(u_expr, pos);
+				std::vector<::Ast *> cases;
+				::Ast *def_case = nullptr;
+				for (isize i = 0; i < ts.body->BlockStmt.stmts.count; i++) {
+					::Ast *c = ts.body->BlockStmt.stmts[i];
+					if (c == nullptr || c->kind != ::Ast_CaseClause) continue;
+					if (c->CaseClause.list.count == 0) def_case = c;
+					else cases.push_back(c);
+				}
+				std::vector<::Ast *> def_q;
+				if (def_case != nullptr) {
+					for (isize k = 0; k < def_case->CaseClause.stmts.count; k++) def_q.push_back(def_case->CaseClause.stmts[k]);
+				}
+				for (size_t i = idx; i < queue.size(); i++) def_q.push_back(queue[i]);
+				std::unordered_map<std::string, ExprPtr> def_env = env;
+				if (!bind_name.empty()) def_env[bind_name] = u_expr;
+				ExprPtr acc = lower_spec_queue(ctx, def_q, 0, std::move(def_env), ret_t);
+				if (!acc) acc = make_default_expr(prog, ret_t, pos);
+
+				for (size_t i = cases.size(); i > 0; i--) {
+					::Ast *cc = cases[i - 1];
+					SourcePos cpos = make_ast_pos(cc);
+					ExprPtr cond;
+					int single_tag = -1;
+					Type single_vt = ut;
+					for (isize k = 0; k < cc->CaseClause.list.count; k++) {
+						::Ast *item = ::unparen_expr(cc->CaseClause.list[k]);
+						::Type *vt_ot = item->tav.mode == ::Addressing_Type ? item->tav.type : ::type_of_expr(item);
+						Type vt = lower_type(vt_ot, cpos);
+						int matched_tag = -1;
+						for (size_t v = 0; v < udef->variants.size(); v++) {
+							if (udef->variants[v].equals(vt)) {
+								matched_tag = (int)v;
+								break;
+							}
+						}
+						if (matched_tag < 0 && item->kind == ::Ast_Ident && odin_str(item->Ident.token.string) == "nil" &&
+						    !udef->variants.empty() && udef->variants[0].kind == TY_UNIT) {
+							matched_tag = 0;
+							vt = Type::make_unit();
+						}
+						if (matched_tag >= 0) {
+							if (cc->CaseClause.list.count == 1) {
+								single_tag = matched_tag;
+								single_vt = vt;
+							}
+							ExprPtr eq = make_binary(BOP_EQ, tag_e, make_bv(0, (uint64_t)matched_tag, 32, false, cpos), Type::make_bool(), false, cpos);
+							cond = cond ? make_binary(BOP_OR, cond, eq, Type::make_bool(), false, cpos) : eq;
+						}
+					}
+					if (!cond) cond = make_bool(false, cpos);
+					std::vector<::Ast *> cq;
+					for (isize k = 0; k < cc->CaseClause.stmts.count; k++) cq.push_back(cc->CaseClause.stmts[k]);
+					for (size_t k = idx; k < queue.size(); k++) cq.push_back(queue[k]);
+					std::unordered_map<std::string, ExprPtr> cenv = env;
+					if (!bind_name.empty()) {
+						if (single_tag >= 0 && single_vt.kind != TY_UNIT) {
+							cenv[bind_name] = make_union_get(u_expr, single_tag, single_vt, cpos);
+						} else {
+							cenv[bind_name] = u_expr;
+						}
+					}
+					ExprPtr cv = lower_spec_queue(ctx, cq, 0, std::move(cenv), ret_t);
 					if (!cv) return nullptr;
 					acc = make_ite(cond, cv, acc, cpos);
 				}

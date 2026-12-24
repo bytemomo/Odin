@@ -280,6 +280,9 @@ static std::string make_type_key(const Type &t_in) {
 	case TY_BIT_SET:
 		snprintf(buf, sizeof(buf), "bset_%u", t.bv_width);
 		return buf;
+	case TY_FLOAT:
+		snprintf(buf, sizeof(buf), "float_%u", t.bv_width);
+		return buf;
 	case TY_REF:
 		return "ref";
 	}
@@ -786,6 +789,10 @@ struct SmtEncoder {
 				return nullptr;
 			}
 			return api.mk_bv_sort(ctx, t.bv_width);
+		case TY_FLOAT: {
+			uint32_t fw = t.bv_width > 0 ? t.bv_width : 64;
+			return api.mk_bv_sort(ctx, fw);
+		}
 		case TY_STRUCT:
 		case TY_UNION:
 		case TY_SLICE:
@@ -825,6 +832,8 @@ struct SmtEncoder {
 		case TY_BV:
 		case TY_BIT_SET:
 			return mk_bv_u64(0, t.bv_width);
+		case TY_FLOAT:
+			return mk_bv_u64(0, t.bv_width > 0 ? t.bv_width : 64);
 		case TY_ENUM: {
 			uint32_t w = bv_like_width(prog, t);
 			const EnumDef *def = prog.find_enum(t.name);
@@ -1076,11 +1085,43 @@ struct SmtEncoder {
 		return api.mk_bvadd(ctx, pc_hi, pc_lo);
 	}
 
-	z3::Ast encode_cast(z3::Ast a, const Type &src_in, const Type &dst_in) {
+	z3::Ast mk_float_uf_app(const std::string &name, const std::vector<z3::Sort> &dom, z3::Sort range, const std::vector<z3::Ast> &args) {
+		z3::FuncDecl decl = nullptr;
+		std::unordered_map<std::string, z3::FuncDecl>::iterator it = uf_cache.find(name);
+		if (it != uf_cache.end()) {
+			decl = it->second;
+		} else {
+			decl = api.mk_func_decl(ctx, mk_sym(name), (unsigned)dom.size(), dom.empty() ? nullptr : dom.data(), range);
+			uf_cache[name] = decl;
+		}
+		return api.mk_app(ctx, decl, (unsigned)args.size(), args.empty() ? nullptr : args.data());
+	}
+
+	z3::Ast encode_cast(z3::Ast a, const Type &src_in, const Type &dst_in, bool is_bitcast = false) {
 		if (!a) return nullptr;
 		const Type &src = unwrap_ref(src_in);
 		const Type &dst = unwrap_ref(dst_in);
 		if (src.equals(dst)) return a;
+
+		if (src.kind == TY_FLOAT || dst.kind == TY_FLOAT) {
+			if (is_bitcast) {
+				z3::Sort ss = api.get_sort(ctx, a);
+				z3::Sort ds = encode_sort(dst);
+				if (ss == ds) return a;
+				if (is_bv_like_kind(src.kind) || src.kind == TY_FLOAT) {
+					uint32_t sw = api.get_bv_sort_size(ctx, ss);
+					if (is_bv_like_kind(dst.kind) || dst.kind == TY_FLOAT) {
+						uint32_t dw = dst.kind == TY_FLOAT ? (dst.bv_width > 0 ? dst.bv_width : 64) : bv_like_width(prog, dst);
+						return coerce_bv_width(a, sw, dw, false);
+					}
+				}
+			}
+			z3::Sort ss = api.get_sort(ctx, a);
+			z3::Sort ds = encode_sort(dst);
+			if (!ds) return nullptr;
+			std::string cname = "__vir_fcast_" + make_type_key(src) + "_to_" + make_type_key(dst);
+			return mk_float_uf_app(cname, {ss}, ds, {a});
+		}
 
 		if (src.kind == TY_BOOL) {
 			if (dst.kind == TY_BOOL) return a;
@@ -1151,6 +1192,10 @@ struct SmtEncoder {
 			return api.mk_bvnot(ctx, a);
 		case UOP_NEG:
 			if (at.kind == TY_MATH_INT) return api.mk_unary_minus(ctx, a);
+			if (at.kind == TY_FLOAT) {
+				z3::Sort fs = api.get_sort(ctx, a);
+				return mk_float_uf_app("__vir_fneg_" + make_type_key(at), {fs}, fs, {a});
+			}
 			if (is_bv_like_kind(at.kind)) return api.mk_bvneg(ctx, a);
 			fail("negation requires numeric operand");
 			return nullptr;
@@ -1158,6 +1203,10 @@ struct SmtEncoder {
 			if (at.kind == TY_MATH_INT) {
 				z3::Ast zero = api.mk_int64(ctx, 0, api.mk_int_sort(ctx));
 				return api.mk_ite(ctx, api.mk_lt(ctx, a, zero), api.mk_unary_minus(ctx, a), a);
+			}
+			if (at.kind == TY_FLOAT) {
+				z3::Sort fs = api.get_sort(ctx, a);
+				return mk_float_uf_app("__vir_fabs_" + make_type_key(at), {fs}, fs, {a});
 			}
 			if (is_bv_like_kind(at.kind)) {
 				uint32_t aw = api.get_bv_sort_size(ctx, api.get_sort(ctx, a));
@@ -1198,6 +1247,34 @@ struct SmtEncoder {
 			if (rt.kind == TY_MATH_INT) return api.mk_bv2int(ctx, res, false);
 			if (is_bv_like_kind(rt.kind)) return coerce_bv_width(res, rw, bv_like_width(prog, rt), false);
 			return coerce_bv_width(res, rw, aw, false);
+		}
+		case UOP_BITREV: {
+			if (!is_bv_like_kind(at.kind)) {
+				fail("bitrev requires bitvector operand");
+				return nullptr;
+			}
+			uint32_t aw = api.get_bv_sort_size(ctx, api.get_sort(ctx, a));
+			z3::Ast acc = api.mk_extract(ctx, 0, 0, a);
+			for (uint32_t bi = 1; bi < aw; bi++) {
+				acc = api.mk_concat(ctx, acc, api.mk_extract(ctx, bi, bi, a));
+			}
+			if (is_bv_like_kind(rt.kind)) return coerce_bv_width(acc, aw, bv_like_width(prog, rt), false);
+			return acc;
+		}
+		case UOP_BSWAP: {
+			if (!is_bv_like_kind(at.kind)) {
+				fail("bswap requires bitvector operand");
+				return nullptr;
+			}
+			uint32_t aw = api.get_bv_sort_size(ctx, api.get_sort(ctx, a));
+			if (aw < 8 || (aw % 8) != 0) return a;
+			uint32_t nbytes = aw / 8;
+			z3::Ast acc = api.mk_extract(ctx, 7, 0, a);
+			for (uint32_t bi = 1; bi < nbytes; bi++) {
+				acc = api.mk_concat(ctx, acc, api.mk_extract(ctx, bi * 8 + 7, bi * 8, a));
+			}
+			if (is_bv_like_kind(rt.kind)) return coerce_bv_width(acc, aw, bv_like_width(prog, rt), false);
+			return acc;
 		}
 		}
 		fail("unhandled unary operator in SMT encoding");
@@ -1386,6 +1463,16 @@ struct SmtEncoder {
 			return api.mk_implies(ctx, a, b);
 		case BOP_EQ:
 		case BOP_NE: {
+			if ((at.kind == TY_FLOAT || bt.kind == TY_FLOAT) && e->wrapping) {
+				uint32_t fw = (at.kind == TY_FLOAT && at.bv_width > 0) ? at.bv_width : ((bt.kind == TY_FLOAT && bt.bv_width > 0) ? bt.bv_width : 64);
+				z3::Sort fs = api.mk_bv_sort(ctx, fw);
+				z3::Sort as = api.get_sort(ctx, a);
+				z3::Sort bs = api.get_sort(ctx, b);
+				if (as != fs) a = mk_float_uf_app("__vir_fcast_arg_" + std::to_string(fw), {as}, fs, {a});
+				if (bs != fs) b = mk_float_uf_app("__vir_fcast_arg_" + std::to_string(fw), {bs}, fs, {b});
+				std::string fname = (e->bop == BOP_EQ ? "__vir_feq_" : "__vir_fne_") + std::to_string(fw);
+				return mk_float_uf_app(fname, {fs, fs}, api.mk_bool_sort(ctx), {a, b});
+			}
 			if (is_bv_like_kind(at.kind) && is_bv_like_kind(bt.kind)) {
 				uint32_t aw = api.get_bv_sort_size(ctx, api.get_sort(ctx, a));
 				uint32_t bw = api.get_bv_sort_size(ctx, api.get_sort(ctx, b));
@@ -1457,6 +1544,40 @@ struct SmtEncoder {
 		case BOP_SLE:
 		case BOP_SGT:
 		case BOP_SGE: {
+			if (at.kind == TY_FIXED_ARRAY && bt.kind == TY_FIXED_ARRAY && at.array_len == bt.array_len &&
+			    at.array_len <= 16 && at.elem && is_bv_like_kind(at.elem->kind) &&
+			    (e->bop == BOP_BIT_AND || e->bop == BOP_BIT_OR || e->bop == BOP_BIT_XOR || e->bop == BOP_BIT_AND_NOT)) {
+				z3::Ast def_e = mk_default_val(*at.elem);
+				z3::Ast arr = api.mk_const_array(ctx, api.mk_bv_sort(ctx, 64), def_e);
+				for (uint64_t idx = 0; idx < at.array_len; idx++) {
+					z3::Ast k = mk_bv_u64(idx, 64);
+					z3::Ast ea = api.mk_select(ctx, a, k);
+					z3::Ast eb = api.mk_select(ctx, b, k);
+					z3::Ast er = nullptr;
+					switch (e->bop) {
+					case BOP_BIT_AND:     er = api.mk_bvand(ctx, ea, eb); break;
+					case BOP_BIT_OR:      er = api.mk_bvor(ctx, ea, eb); break;
+					case BOP_BIT_XOR:     er = api.mk_bvxor(ctx, ea, eb); break;
+					case BOP_BIT_AND_NOT: er = api.mk_bvand(ctx, ea, api.mk_bvnot(ctx, eb)); break;
+					default: break;
+					}
+					arr = api.mk_store(ctx, arr, k, er);
+				}
+				return arr;
+			}
+			if (at.kind == TY_FLOAT || bt.kind == TY_FLOAT) {
+				uint32_t fw = (at.kind == TY_FLOAT && at.bv_width > 0) ? at.bv_width : ((bt.kind == TY_FLOAT && bt.bv_width > 0) ? bt.bv_width : 64);
+				z3::Sort fs = api.mk_bv_sort(ctx, fw);
+				z3::Sort as = api.get_sort(ctx, a);
+				z3::Sort bs = api.get_sort(ctx, b);
+				if (as != fs) a = mk_float_uf_app("__vir_fcast_arg_" + std::to_string(fw), {as}, fs, {a});
+				if (bs != fs) b = mk_float_uf_app("__vir_fcast_arg_" + std::to_string(fw), {bs}, fs, {b});
+				bool is_cmp = (e->bop == BOP_ULT || e->bop == BOP_ULE || e->bop == BOP_UGT || e->bop == BOP_UGE ||
+				               e->bop == BOP_SLT || e->bop == BOP_SLE || e->bop == BOP_SGT || e->bop == BOP_SGE);
+				z3::Sort rs = is_cmp ? api.mk_bool_sort(ctx) : fs;
+				std::string fname = "__vir_fbop_" + std::to_string((int)e->bop) + "_" + std::to_string(fw);
+				return mk_float_uf_app(fname, {fs, fs}, rs, {a, b});
+			}
 			if (at.kind == TY_MATH_INT && bt.kind == TY_MATH_INT) {
 				z3::Ast args[2] = {a, b};
 				switch (e->bop) {
@@ -1727,8 +1848,7 @@ struct SmtEncoder {
 				if (body_ast && !has_error && !g_smt_err_slot.has_error) {
 					z3::Ast lhs = api.mk_app(ctx, decl, (unsigned)bound_asts.size(), bound_asts.data());
 					z3::Ast eq = api.mk_eq(ctx, lhs, body_ast);
-					z3::Ast pat = lhs;
-					z3::Ast q = api.mk_forall_const(ctx, 0, (unsigned)bound_apps.size(), bound_apps.data(), 1, &pat, eq);
+					z3::Ast q = api.mk_forall_const(ctx, 0, (unsigned)bound_apps.size(), bound_apps.data(), 0, nullptr, eq);
 					add_assert(q);
 				} else if (!g_smt_err_slot.has_error) {
 					has_error = false;
@@ -1930,7 +2050,7 @@ struct SmtEncoder {
 				return nullptr;
 			}
 			z3::Ast a = encode_expr(e->args[0]);
-			return encode_cast(a, e->args[0]->type, e->type);
+			return encode_cast(a, e->args[0]->type, e->type, e->wrapping);
 		}
 		case EX_MATH_INT: {
 			if (e->args.size() != 1) {
@@ -2180,6 +2300,21 @@ struct SmtEncoder {
 			z3::Ast def_e = mk_default_val(*dt.elem);
 			if (!def_e) return nullptr;
 			z3::Ast arr = api.mk_const_array(ctx, api.mk_bv_sort(ctx, 64), def_e);
+			if (e->bool_val && e->args.size() == 1) {
+				z3::Ast len_ast = encode_expr(e->args[0]);
+				if (!len_ast) return nullptr;
+				len_ast = coerce_bv_width(len_ast, api.get_bv_sort_size(ctx, api.get_sort(ctx, len_ast)), 64, true);
+				if (dt.kind == TY_FIXED_ARRAY) {
+					return arr;
+				}
+				TupleInfo info;
+				if (!get_or_build_tuple(dt, &info)) return nullptr;
+				std::vector<z3::Ast> fields;
+				fields.push_back(len_ast);
+				if (dt.kind == TY_DYN_ARRAY) fields.push_back(len_ast);
+				fields.push_back(arr);
+				return mk_tuple_val(info, fields);
+			}
 			for (size_t i = 0; i < e->args.size(); i++) {
 				z3::Ast ev = encode_expr(e->args[i]);
 				if (!ev) return nullptr;
@@ -2481,6 +2616,14 @@ struct SmtEncoder {
 			U128 v;
 			if (parse_dec_to_u128(ns, &v)) {
 				return u128_to_hex(u128_mask_width(v, t.bv_width));
+			}
+			return ns ? std::string(ns) : std::string("?");
+		}
+		case TY_FLOAT: {
+			const char *ns = api.get_numeral_string(ctx, val);
+			U128 v;
+			if (parse_dec_to_u128(ns, &v)) {
+				return "float(" + u128_to_hex(u128_mask_width(v, t.bv_width > 0 ? t.bv_width : 64)) + ")";
 			}
 			return ns ? std::string(ns) : std::string("?");
 		}

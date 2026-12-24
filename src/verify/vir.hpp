@@ -31,6 +31,7 @@ enum TypeKind {
 	TY_FIXED_ARRAY,
 	TY_MAP,
 	TY_BIT_SET,
+	TY_FLOAT,
 	TY_REF,
 	TY_UNIT,
 };
@@ -77,6 +78,9 @@ struct Type {
 	}
 	static Type make_bit_set(uint32_t width, int64_t lo, int64_t hi) {
 		Type t; t.kind = TY_BIT_SET; t.bv_width = width; t.bit_set_lo = lo; t.bit_set_hi = hi; return t;
+	}
+	static Type make_float(uint32_t width) {
+		Type t; t.kind = TY_FLOAT; t.bv_width = width; return t;
 	}
 	static Type make_ref(const Type &inner) {
 		Type t; t.kind = TY_REF; t.elem = std::make_shared<Type>(inner); return t;
@@ -152,6 +156,8 @@ enum UnaryOp {
 	UOP_CTZ,
 	UOP_POPCOUNT,
 	UOP_ABS,
+	UOP_BITREV,
+	UOP_BSWAP,
 };
 
 enum BinaryOp {

@@ -31,6 +31,8 @@ static const char *unary_op_str(UnaryOp op) {
 	case UOP_CTZ:      return "ctz";
 	case UOP_POPCOUNT: return "popcount";
 	case UOP_ABS:      return "abs";
+	case UOP_BITREV:   return "bitrev";
+	case UOP_BSWAP:    return "bswap";
 	}
 	return "?uop";
 }
@@ -210,6 +212,10 @@ static void canon_expr(const ExprPtr &e, std::string *out) {
 		out->push_back(':');
 		append_u64(out, e->bv_val.lo);
 		break;
+	case EX_SLICE_MK:
+		out->push_back(',');
+		append_bool(out, e->bool_val);
+		break;
 	case EX_OLD:
 	case EX_ITE:
 	case EX_CAST:
@@ -218,7 +224,6 @@ static void canon_expr(const ExprPtr &e, std::string *out) {
 	case EX_SLICE_GET:
 	case EX_SLICE_SET:
 	case EX_SLICE_SUB:
-	case EX_SLICE_MK:
 	case EX_SLICE_CAP:
 	case EX_MAP_MK:
 	case EX_MAP_LEN:
@@ -382,6 +387,7 @@ struct DepCollector {
 		case TY_BV:
 		case TY_MATH_INT:
 		case TY_BIT_SET:
+		case TY_FLOAT:
 		case TY_UNIT:
 			break;
 		}
@@ -564,6 +570,9 @@ std::string type_to_string(const Type &t) {
 			(long long)t.bit_set_hi,
 			t.bv_width
 		);
+		return std::string(buf);
+	case TY_FLOAT:
+		snprintf(buf, sizeof(buf), "f%u", t.bv_width);
 		return std::string(buf);
 	case TY_REF:
 		return "&" + (t.elem ? type_to_string(*t.elem) : std::string("unit"));

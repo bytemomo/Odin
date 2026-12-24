@@ -450,6 +450,7 @@ static McValue mc_default_value(const Program &prog, const Type &t_in, int depth
 	case TY_MATH_INT: return McValue::make_int(0);
 	case TY_BV: return McValue::make_bv(U128(0, 0), t.bv_width, t.is_signed);
 	case TY_BIT_SET: return McValue::make_bv(U128(0, 0), t.bv_width, false);
+	case TY_FLOAT: return McValue::make_bv(U128(0, 0), t.bv_width > 0 ? t.bv_width : 64, false);
 	case TY_ENUM: {
 		const EnumDef *def = prog.find_enum(t.name);
 		if (def && !def->variants.empty()) {
@@ -586,6 +587,11 @@ static std::vector<McValue> mc_gen_domain(const Program &prog, const Type &t_in,
 			mc_add_unique_bv(&out, mc_u128_shl(U128(0, 1), i), w, false);
 		}
 		mc_add_unique_bv(&out, mc_u128_max(w, false), w, false);
+		return out;
+	}
+	case TY_FLOAT: {
+		uint32_t w = t.bv_width > 0 ? t.bv_width : 64;
+		mc_add_unique_bv(&out, U128(0, 0), w, false);
 		return out;
 	}
 	case TY_STRUCT: {
@@ -856,6 +862,35 @@ static std::vector<McValue> mc_eval_expr(
 				a.as_bv(&bv, &w, &s);
 				uint32_t c = mc_u128_popcount(bv, w);
 				res.push_back(mc_eval_cast(prog, McValue::make_bv(U128(0, c), w, false), e->type));
+				break;
+			}
+			case UOP_BITREV: {
+				U128 bv; uint32_t w = 64; bool s = false;
+				a.as_bv(&bv, &w, &s);
+				U128 out_v(0, 0);
+				for (uint32_t bi = 0; bi < w && bi < 128; bi++) {
+					bool bit = (bi < 64) ? (((bv.lo >> bi) & 1ULL) != 0) : (((bv.hi >> (bi - 64)) & 1ULL) != 0);
+					if (bit) {
+						uint32_t dst_b = (w - 1) - bi;
+						if (dst_b < 64) out_v.lo |= (1ULL << dst_b);
+						else out_v.hi |= (1ULL << (dst_b - 64));
+					}
+				}
+				res.push_back(mc_eval_cast(prog, McValue::make_bv(out_v, w, false), e->type));
+				break;
+			}
+			case UOP_BSWAP: {
+				U128 bv; uint32_t w = 64; bool s = false;
+				a.as_bv(&bv, &w, &s);
+				uint32_t nbytes = w / 8;
+				U128 out_v(0, 0);
+				for (uint32_t i = 0; i < nbytes && i < 16; i++) {
+					uint8_t byte = (i < 8) ? (uint8_t)((bv.lo >> (i * 8)) & 0xFFULL) : (uint8_t)((bv.hi >> ((i - 8) * 8)) & 0xFFULL);
+					uint32_t di = nbytes - 1 - i;
+					if (di < 8) out_v.lo |= ((uint64_t)byte << (di * 8));
+					else out_v.hi |= ((uint64_t)byte << ((di - 8) * 8));
+				}
+				res.push_back(mc_eval_cast(prog, McValue::make_bv(out_v, w, false), e->type));
 				break;
 			}
 			}
@@ -1301,6 +1336,17 @@ static std::vector<McValue> mc_eval_expr(
 		McValue r;
 		r.kind = McValue::MV_SLICE;
 		r.type = e->type;
+		if (e->bool_val && e->args.size() == 1) {
+			std::vector<McValue> lvs = mc_eval_expr(prog, e->args[0], env, inline_stack, err);
+			if (err->has_error || lvs.empty()) return res;
+			uint64_t n = lvs[0].bv.lo;
+			if (n > 100000) { err->set_err("dynamic make slice length exceeds model-check limit"); return res; }
+			McValue def_v = e->type.elem ? mc_default_value(prog, *e->type.elem) : McValue();
+			r.elems.assign((size_t)n, def_v);
+			r.cap = r.elems.size();
+			res.push_back(std::move(r));
+			return res;
+		}
 		for (size_t i = 0; i < e->args.size(); i++) {
 			std::vector<McValue> evs = mc_eval_expr(prog, e->args[i], env, inline_stack, err);
 			if (err->has_error || evs.empty()) return res;
@@ -1874,11 +1920,11 @@ struct BmcEnv {
 					std::unordered_set<std::string> havoced;
 					for (size_t k = 0; k < callee->params.size() && k < s->call_args.size(); k++) {
 						const Param &cp = callee->params[k];
-						bool is_mut = cp.is_mut_ref;
-						for (size_t m = 0; !is_mut && m < callee->modifies.size(); m++) {
+						bool is_mut = !callee->is_pure && cp.is_mut_ref;
+						for (size_t m = 0; !is_mut && !callee->is_pure && m < callee->modifies.size(); m++) {
 							if (callee->modifies[m] == cp.name) is_mut = true;
 						}
-						for (size_t m = 0; !is_mut && m < callee->grows.size(); m++) {
+						for (size_t m = 0; !is_mut && !callee->is_pure && m < callee->grows.size(); m++) {
 							if (callee->grows[m] == cp.name) is_mut = true;
 						}
 						if (!is_mut) continue;

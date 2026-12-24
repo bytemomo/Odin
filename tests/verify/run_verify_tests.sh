@@ -584,4 +584,227 @@ fi
 echo "$out" | grep -q "unreachable code reached" || fail "reg_unreachable_bad wrong diagnostic: $out"
 pass "soundness_regressions (loop/diff-root/uninit/read/append aliases, map len==0 & max consistency, unreachable())"
 
+# 17. Phase 4 production-compiler features (positive + negative)
+cat > "$TMP_DIR/phase4_pass.odin" << 'EOF'
+#+verify
+package phase4_pass
+
+import "base:intrinsics"
+
+Rec_Idx :: distinct u32
+Typ_Idx :: distinct u32
+
+Base_Union :: union #no_nil {
+	Rec_Idx,
+	Typ_Idx,
+}
+
+Fail_Detail :: struct { code: u32 }
+Nested_Err :: union #shared_nil { Maybe(Fail_Detail) }
+
+Bf_Flags :: bit_field u8 {
+	lo: u8 | 4,
+	hi: u8 | 4,
+}
+
+Color :: enum u8 { Red = 0, Green = 1, Blue = 2 }
+Reg_Mask :: distinct [4]u64
+
+base_is_rec :: spec(u: Base_Union) -> bool {
+	switch _ in u {
+	case Rec_Idx: return true
+	case Typ_Idx: return false
+	}
+	return false
+}
+
+unwrap_base :: proc(u: Base_Union) -> (r: u32) [
+	#pure,
+	#post base_is_rec(u) => r == 1,
+	#post !base_is_rec(u) => r == 2,
+] {
+	switch _ in u {
+	case Rec_Idx: return 1
+	case Typ_Idx: return 2
+	}
+	unreachable()
+}
+
+nested_err_make :: proc(c: u32) -> (e: Nested_Err) [
+	#pure,
+	#post e != nil,
+] {
+	return Fail_Detail{code = c}
+}
+
+nested_err_code :: proc(e: Nested_Err) -> u32 [
+	#pure,
+	#pre e != nil,
+] {
+	switch w in e {
+	case Maybe(Fail_Detail):
+		v := w.(Fail_Detail)
+		return v.code
+	}
+	unreachable()
+}
+
+defer_lifo :: proc() -> (r: u64) [
+	#post r == 20,
+] {
+	x: u64 = 1
+	{
+		defer x *= 2
+		defer x += 9
+	}
+	return x
+}
+
+or_return_test :: proc(x: u64) -> (r: u64, ok: bool) [
+	#post ok => r == x + 1,
+] {
+	helper :: proc(v: u64) -> (res: u64, good: bool) [
+		#post good => (res == v && res < max(u64)),
+	] {
+		if v == max(u64) do return 0, false
+		return v, true
+	}
+	a := helper(x) or_return
+	return a + 1, true
+}
+
+or_else_test :: proc(m: Maybe(u32)) -> (r: u32) [
+	#pure,
+	#post (m == nil) => r == 7,
+] {
+	return m.? or_else 7
+}
+
+bit_intrinsics :: proc(x: u32) -> (a, b: u32) [
+	#pure,
+	#post a == x && b == x,
+] {
+	return intrinsics.reverse_bits(intrinsics.reverse_bits(x)),
+	       intrinsics.byte_swap(intrinsics.byte_swap(x))
+}
+
+float_bit_roundtrip :: proc(bits: u64) -> (out: u64) [
+	#pure,
+	#post out == bits,
+] {
+	f := transmute(f64)bits
+	return transmute(u64)f
+}
+
+zero_make_test :: proc(n: int) -> (r: u64) [
+	#pre n >= 1,
+	#post r == 0,
+] {
+	buf := make([]u64, n)
+	defer delete(buf)
+	return buf[0]
+}
+
+bitfield_read :: proc(f: Bf_Flags) -> u8 [
+	#pure,
+] {
+	return f.lo
+}
+
+fixed_array_bitwise :: proc(a, b: Reg_Mask) -> (c: Reg_Mask) [
+	#pure,
+	#post c[0] == (a[0] & b[0]),
+] {
+	return a & b
+}
+
+enum_and_reverse_for :: proc(s: []u64) -> (sum: u64) {
+	seen: bit_set[Color]
+	for col in Color {
+		seen += {col}
+	}
+	_ = seen
+	#reverse for v in s {
+		sum = sum ~ v
+	}
+	return sum
+}
+
+Box :: struct { val: u64 }
+read_box :: proc(b: ^Box) -> (v: u64) [
+	#pure,
+	#post v == b.val,
+] {
+	return b.val
+}
+
+pure_loop_no_havoc :: proc(b: ^Box, n: int) -> (r: u64) [
+	#pre n >= 0 && b.val == 42,
+	#post r == 42,
+] {
+	acc: u64 = 42
+	for i in 0 ..< n [
+		#inv 0 <= i && i <= n,
+		#inv acc == 42,
+	] {
+		acc = read_box(b)
+	}
+	return acc
+}
+
+main :: proc() {
+	if defer_lifo() != 20 do panic("defer")
+	a, b := bit_intrinsics(0x12345678)
+	if a != 0x12345678 || b != 0x12345678 do panic("bits")
+	if float_bit_roundtrip(0x3ff0000000000000) != 0x3ff0000000000000 do panic("float")
+	if unwrap_base(Rec_Idx(5)) != 1 || unwrap_base(Typ_Idx(5)) != 2 do panic("distinct")
+}
+EOF
+p4_out="$("$ODIN_BIN" verify "$TMP_DIR/phase4_pass.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)" || fail "phase4_pass verify failed: $p4_out"
+echo "$p4_out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "phase4_pass bad summary: $p4_out"
+"$ODIN_BIN" build "$TMP_DIR/phase4_pass.odin" -file -verify -verify-z3="$Z3_LIB" -verify-no-cache -out:"$TMP_DIR/phase4_pass_bin" >/dev/null
+"$TMP_DIR/phase4_pass_bin"
+pass "phase4_pass verify + erasure build & run"
+
+cat > "$TMP_DIR/phase4_neg.odin" << 'EOF'
+#+verify
+package phase4_neg
+
+import "base:intrinsics"
+
+bad_defer_order :: proc() -> (r: u64) [ #post r == 11 ] {
+	x: u64 = 1
+	{
+		defer x *= 2
+		defer x += 9
+	}
+	return x
+}
+
+bad_bswap :: proc(x: u32) -> (r: u32) [ #pure, #post r == x ] {
+	return intrinsics.byte_swap(x)
+}
+
+Rec_A :: distinct u32
+Rec_B :: distinct u32
+U_AB :: union #no_nil { Rec_A, Rec_B }
+
+bad_distinct_switch :: proc(u: U_AB) -> (r: u32) [ #pure, #post r == 1 ] {
+	switch _ in u {
+	case Rec_A: return 1
+	case Rec_B: return 2
+	}
+	unreachable()
+}
+EOF
+p4n_json="$("$ODIN_BIN" verify "$TMP_DIR/phase4_neg.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache -verify-format:json 2>&1 || true)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+for pname in ["bad_defer_order", "bad_bswap", "bad_distinct_switch"]:
+    hits = [r for r in d["results"] if r["status"] == "refuted" and pname in r["proc"]]
+    assert hits, (pname, d["results"])
+' "$p4n_json" || fail "phase4_neg validation failed: $p4n_json"
+pass "phase4_neg (defer LIFO bug, byte_swap bug, distinct union tag bug)"
+
 echo "ALL VERIFY TESTS PASSED!"

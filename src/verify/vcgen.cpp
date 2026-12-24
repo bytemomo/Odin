@@ -244,9 +244,9 @@ static void collect_assigned_vars_stmt(
 		if (callee) {
 			for (size_t i = 0; i < callee->params.size() && i < s->call_args.size(); i++) {
 				const Param &cp = callee->params[i];
-				bool is_mut = cp.is_mut_ref ||
+				bool is_mut = !callee->is_pure && (cp.is_mut_ref ||
 					str_vec_contains(callee->modifies, cp.name) ||
-					str_vec_contains(callee->grows, cp.name);
+					str_vec_contains(callee->grows, cp.name));
 				if (is_mut && s->call_args[i] && s->call_args[i]->kind == EX_VAR && !s->call_args[i]->name.empty()) {
 					const std::string &av = s->call_args[i]->name;
 					if (out_types->find(av) == out_types->end() || (*out_types)[av].kind == TY_UNIT) {
@@ -507,6 +507,7 @@ struct VcGenerator {
 		case TY_MATH_INT:
 		case TY_FIXED_ARRAY:
 		case TY_BIT_SET:
+		case TY_FLOAT:
 		case TY_REF:
 		case TY_UNIT:
 			break;
@@ -805,6 +806,8 @@ struct VcGenerator {
 					(ti->second->kind == EX_VAR && ei->second->kind == EX_VAR && ti->second->name == ei->second->name);
 				if (same || ti->second->type.kind == TY_UNIT) {
 					st->var_env[k] = ti->second;
+				} else if (!unwrap_ref(ti->second->type).equals(unwrap_ref(ei->second->type))) {
+					st->var_env.erase(k);
 				} else {
 					Type mt = resolve_var_type(*st, k, ti->second->type);
 					ExprPtr mvar = make_fresh_var(k, "m", mt, pos);
@@ -1093,6 +1096,16 @@ struct VcGenerator {
 					if (!cr.name.empty()) renv[cr.name] = rv;
 					st->add_assume(subst_expr(cr.refinement, renv, callee_pre_env));
 				}
+			}
+		}
+
+		if (callee->is_pure && callee->returns.size() == 1 &&
+		    !s->call_rets.empty() && !s->call_rets[0].empty() &&
+		    eval_args.size() == callee->params.size()) {
+			VarEnv::const_iterator rit = st->var_env.find(s->call_rets[0]);
+			if (rit != st->var_env.end() && rit->second) {
+				ExprPtr call_e = make_spec_call(s->callee, eval_args, callee->returns[0].type, eff_pos);
+				st->add_assume(make_binary(BOP_EQ, rit->second, call_e, Type::make_bool(), false, eff_pos));
 			}
 		}
 
