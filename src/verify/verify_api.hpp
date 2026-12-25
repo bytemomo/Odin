@@ -28,6 +28,8 @@ enum VerifyClauseKind : u8 {
 	VerifyClause_Pure,
 	VerifyClause_Ghost,
 	VerifyClause_Oom,
+	VerifyClause_Opaque,
+	VerifyClause_Fuel,
 };
 
 struct VerifyClause {
@@ -47,6 +49,9 @@ struct VerifyClauseList {
 	bool                is_pure;
 	bool                is_ghost;
 	bool                is_oom;
+	bool                is_opaque;
+	bool                has_fuel;
+	u32                 fuel;
 };
 
 struct VerifyDepParam {
@@ -86,6 +91,7 @@ enum VerifyExprKind : u8 {
 	VerifyExpr_Assume,
 	VerifyExpr_Any,
 	VerifyExpr_Ghost,
+	VerifyExpr_Reveal,
 };
 
 struct VerifyExprNode {
@@ -100,6 +106,7 @@ struct VerifyExprNode {
 	Ast *          arg1;
 	Ast *          max_len_expr;
 	bool           is_range_quant;
+	Array<Array<Ast *>> triggers;
 };
 
 enum VerifyFormat : u8 {

@@ -1,6 +1,7 @@
 #include "vcgen.hpp"
 
 #include <algorithm>
+#include <functional>
 #include <stdint.h>
 #include <stdio.h>
 #include <string>
@@ -70,17 +71,20 @@ static ExprPtr subst_expr_rec(
 	case EX_FORALL:
 	case EX_EXISTS: {
 		ExprPtr ne = std::make_shared<Expr>(*e);
+		std::unordered_set<std::string> inner_bound = bound;
+		inner_bound.insert(e->binder);
 		if (e->is_range_quant && e->args.size() >= 3) {
 			ne->args[0] = subst_expr_rec(e->args[0], var_env, old_env, bound, memo);
 			ne->args[1] = subst_expr_rec(e->args[1], var_env, old_env, bound, memo);
-			std::unordered_set<std::string> inner_bound = bound;
-			inner_bound.insert(e->binder);
 			ne->args[2] = subst_expr_rec(e->args[2], var_env, old_env, inner_bound, nullptr);
 		} else if (!e->args.empty()) {
-			std::unordered_set<std::string> inner_bound = bound;
-			inner_bound.insert(e->binder);
 			for (size_t i = 0; i < e->args.size(); i++) {
 				ne->args[i] = subst_expr_rec(e->args[i], var_env, old_env, inner_bound, nullptr);
+			}
+		}
+		for (size_t ti = 0; ti < ne->triggers.size(); ti++) {
+			for (size_t tj = 0; tj < ne->triggers[ti].size(); tj++) {
+				ne->triggers[ti][tj] = subst_expr_rec(ne->triggers[ti][tj], var_env, old_env, inner_bound, nullptr);
 			}
 		}
 		res = ne;
@@ -318,6 +322,7 @@ struct SymState {
 	std::unordered_map<std::string, Type> var_types;
 	std::vector<ExprPtr> path_conds;
 	std::vector<ExprPtr> local_assumes;
+	std::vector<std::string> revealed_funcs;
 	bool returned;
 	bool broken;
 	bool continued;
@@ -343,9 +348,80 @@ struct VcGenerator {
 	std::unordered_set<std::string> declared_names;
 	VarEnv old_env;
 	uint64_t fresh_counter;
+	std::unordered_map<std::string, std::unordered_set<std::string>> fn_read_fields;
+	std::unordered_set<std::string> fn_whole_structs;
 
 	VcGenerator(const Program &p, const Func &f, std::vector<VC> *o)
 		: prog(p), fn(f), out(o), fresh_counter(0) {}
+
+	void scan_expr_fields(const ExprPtr &e, std::unordered_set<const Expr *> *vis) {
+		if (!e || !vis->insert(e.get()).second) return;
+		if (e->kind == EX_STRUCT_GET && !e->args.empty() && e->args[0]) {
+			const Type &st = unwrap_ref(e->args[0]->type);
+			if (st.kind == TY_STRUCT && !st.name.empty() && !e->field_or_callee.empty()) {
+				fn_read_fields[st.name].insert(e->field_or_callee);
+			}
+		} else if (e->kind == EX_BINARY && (e->bop == BOP_EQ || e->bop == BOP_NE) && e->args.size() == 2) {
+			for (size_t i = 0; i < 2; i++) {
+				if (e->args[i]) {
+					const Type &st = unwrap_ref(e->args[i]->type);
+					if (st.kind == TY_STRUCT && !st.name.empty()) {
+						fn_whole_structs.insert(st.name);
+					}
+				}
+			}
+		} else if (e->kind == EX_SPEC_CALL) {
+			for (size_t i = 0; i < e->args.size(); i++) {
+				if (e->args[i]) {
+					const Type &st = unwrap_ref(e->args[i]->type);
+					if (st.kind == TY_STRUCT && !st.name.empty()) {
+						fn_whole_structs.insert(st.name);
+					}
+				}
+			}
+		}
+		for (size_t i = 0; i < e->args.size(); i++) {
+			scan_expr_fields(e->args[i], vis);
+		}
+	}
+
+	void scan_stmt_fields(const StmtPtr &s, std::unordered_set<const Expr *> *vis) {
+		if (!s) return;
+		scan_expr_fields(s->expr, vis);
+		scan_expr_fields(s->obligation.formula, vis);
+		for (size_t i = 0; i < s->invariants.size(); i++) scan_expr_fields(s->invariants[i], vis);
+		for (size_t i = 0; i < s->decreases.size(); i++) scan_expr_fields(s->decreases[i], vis);
+		for (size_t i = 0; i < s->call_args.size(); i++) scan_expr_fields(s->call_args[i], vis);
+		for (size_t i = 0; i < s->body.size(); i++) scan_stmt_fields(s->body[i], vis);
+		for (size_t i = 0; i < s->else_body.size(); i++) scan_stmt_fields(s->else_body[i], vis);
+	}
+
+	void init_fn_read_fields() {
+		std::unordered_set<const Expr *> vis;
+		for (size_t i = 0; i < fn.preconditions.size(); i++) scan_expr_fields(fn.preconditions[i], &vis);
+		for (size_t i = 0; i < fn.postconditions.size(); i++) scan_expr_fields(fn.postconditions[i], &vis);
+		for (size_t i = 0; i < fn.decreases.size(); i++) scan_expr_fields(fn.decreases[i], &vis);
+		for (size_t i = 0; i < fn.params.size(); i++) scan_expr_fields(fn.params[i].refinement, &vis);
+		for (size_t i = 0; i < fn.returns.size(); i++) scan_expr_fields(fn.returns[i].refinement, &vis);
+		scan_stmt_fields(fn.body, &vis);
+		std::vector<std::string> snames;
+		for (std::unordered_map<std::string, std::unordered_set<std::string>>::const_iterator it = fn_read_fields.begin(); it != fn_read_fields.end(); ++it) {
+			snames.push_back(it->first);
+		}
+		for (size_t i = 0; i < snames.size(); i++) {
+			const StructDef *sd = prog.find_struct(snames[i]);
+			if (!sd) continue;
+			for (size_t k = 0; k < sd->invariants.size(); k++) scan_expr_fields(sd->invariants[k], &vis);
+			for (size_t k = 0; k < sd->fields.size(); k++) scan_expr_fields(sd->fields[k].refinement, &vis);
+		}
+	}
+
+	bool is_field_needed_for_frame(const std::string &struct_name, const std::string &field_name) const {
+		if (fn_whole_structs.count(struct_name) > 0) return true;
+		std::unordered_map<std::string, std::unordered_set<std::string>>::const_iterator it = fn_read_fields.find(struct_name);
+		if (it == fn_read_fields.end()) return false;
+		return it->second.count(field_name) > 0;
+	}
 
 	std::string proc_display_name() const {
 		return fn.qualified_name.empty() ? fn.name : fn.qualified_name;
@@ -385,6 +461,7 @@ struct VcGenerator {
 		vc.env = declared_vars;
 		vc.assumptions = st.path_conds;
 		vc.goal = goal;
+		vc.revealed_funcs = st.revealed_funcs;
 		out->push_back(std::move(vc));
 	}
 
@@ -758,13 +835,48 @@ struct VcGenerator {
 
 		for (size_t i = 0; i < fn.params.size(); i++) {
 			const Param &p = fn.params[i];
-			bool is_mut = p.is_mut_ref ||
-				str_vec_contains(fn.modifies, p.name) ||
-				str_vec_contains(fn.grows, p.name);
-			if (!is_mut || p.name.empty()) continue;
+			bool whole_mut = str_vec_contains(fn.modifies, p.name) || str_vec_contains(fn.grows, p.name);
+			std::unordered_set<std::string> allowed_fields;
+			for (size_t mfi = 0; mfi < fn.modifies_fields.size(); mfi++) {
+				if (fn.modifies_fields[mfi].first == p.name) {
+					allowed_fields.insert(fn.modifies_fields[mfi].second);
+				}
+			}
+			bool is_mut = p.is_mut_ref || whole_mut || !allowed_fields.empty();
+			bool is_modified_slice = false;
+			if (!is_mut && unwrap_ref(p.type).kind == TY_SLICE && p.refinement && !p.name.empty()) {
+				VarEnv::const_iterator pit0 = st.var_env.find(p.name);
+				VarEnv::const_iterator oit0 = old_env.find(p.name);
+				if (pit0 != st.var_env.end() && oit0 != old_env.end() && pit0->second.get() != oit0->second.get()) {
+					is_modified_slice = true;
+				}
+			}
+			if ((!is_mut && !is_modified_slice) || p.name.empty()) continue;
 			VarEnv::const_iterator pit = st.var_env.find(p.name);
 			if (pit == st.var_env.end() || !pit->second) continue;
 			ExprPtr pval = pit->second;
+			if (!allowed_fields.empty() && !whole_mut) {
+				VarEnv::const_iterator oit = old_env.find(p.name);
+				const Type &upt = unwrap_ref(p.type);
+				if (oit != old_env.end() && oit->second && upt.kind == TY_STRUCT) {
+					const StructDef *sd = prog.find_struct(upt.name);
+					if (sd) {
+						for (size_t fi = 0; fi < sd->fields.size(); fi++) {
+							const FieldDef &fd = sd->fields[fi];
+							if (allowed_fields.count(fd.name) > 0) continue;
+							ExprPtr cur_f = make_struct_get(pval, fd.name, fd.type, eff_pos);
+							ExprPtr old_f = make_struct_get(oit->second, fd.name, fd.type, eff_pos);
+							ExprPtr eq = make_binary(BOP_EQ, cur_f, old_f, Type::make_bool(), false, eff_pos);
+							Obligation ob;
+							ob.kind = OB_POST;
+							ob.proc_name = proc_display_name();
+							ob.pos = eff_pos;
+							ob.label = "frame preservation: untouched field " + p.name + "." + fd.name;
+							emit_vc(ob, eq, st);
+						}
+					}
+				}
+			}
 			if (p.refinement) {
 				VarEnv penv = st.var_env;
 				penv["it"] = pval;
@@ -1005,6 +1117,137 @@ struct VcGenerator {
 		}
 		std::sort(mod_vars.begin(), mod_vars.end());
 
+		struct LoopWriteInfo {
+			std::unordered_set<std::string> whole_written;
+			std::unordered_map<std::string, std::unordered_set<std::string>> written_fields;
+			std::unordered_set<std::string> slice_elem_only;
+		};
+		auto is_struct_set_chain_for = [](const ExprPtr &e, const std::string &var, std::unordered_set<std::string> *fields) -> bool {
+			ExprPtr cur = e;
+			bool any = false;
+			while (cur && cur->kind == EX_STRUCT_SET && !cur->args.empty()) {
+				fields->insert(cur->field_or_callee);
+				cur = cur->args[0];
+				any = true;
+			}
+			return any && cur && cur->kind == EX_VAR && cur->name == var;
+		};
+		auto is_slice_set_chain_for = [](const ExprPtr &e, const std::string &var) -> bool {
+			ExprPtr cur = e;
+			bool any = false;
+			while (cur && cur->kind == EX_SLICE_SET && !cur->args.empty()) {
+				cur = cur->args[0];
+				any = true;
+			}
+			return any && cur && cur->kind == EX_VAR && cur->name == var;
+		};
+		std::function<void(const std::vector<StmtPtr> &, LoopWriteInfo *)> analyze_loop_writes =
+			[&](const std::vector<StmtPtr> &list, LoopWriteInfo *info) {
+				for (size_t i = 0; i < list.size(); i++) {
+					const StmtPtr &st_i = list[i];
+					if (!st_i) continue;
+					switch (st_i->kind) {
+					case ST_ASSIGN: {
+						const std::string &tv = st_i->target_var;
+						if (tv.empty()) break;
+						std::unordered_set<std::string> flds;
+						if (is_struct_set_chain_for(st_i->expr, tv, &flds)) {
+							for (std::unordered_set<std::string>::const_iterator fit = flds.begin(); fit != flds.end(); ++fit) {
+								info->written_fields[tv].insert(*fit);
+							}
+						} else if (is_slice_set_chain_for(st_i->expr, tv)) {
+							info->slice_elem_only.insert(tv);
+						} else {
+							info->whole_written.insert(tv);
+						}
+						break;
+					}
+					case ST_HAVOC:
+					case ST_SORT:
+						if (!st_i->target_var.empty()) info->whole_written.insert(st_i->target_var);
+						break;
+					case ST_CALL: {
+						const Func *cf = prog.find_func(st_i->callee);
+						for (size_t ri = 0; ri < st_i->call_rets.size(); ri++) {
+							if (!st_i->call_rets[ri].empty()) info->whole_written.insert(st_i->call_rets[ri]);
+						}
+						std::unordered_set<std::string> field_framed_vars;
+						if (cf && !cf->is_pure) {
+							for (size_t pi = 0; pi < cf->params.size() && pi < st_i->call_args.size(); pi++) {
+								const Param &cp = cf->params[pi];
+								if (!st_i->call_args[pi] || st_i->call_args[pi]->kind != EX_VAR || st_i->call_args[pi]->name.empty()) continue;
+								const std::string &cv = st_i->call_args[pi]->name;
+								bool whole_m = str_vec_contains(cf->modifies, cp.name) || str_vec_contains(cf->grows, cp.name);
+								std::unordered_set<std::string> mf;
+								for (size_t mfi = 0; mfi < cf->modifies_fields.size(); mfi++) {
+									if (cf->modifies_fields[mfi].first == cp.name) mf.insert(cf->modifies_fields[mfi].second);
+								}
+								if (!mf.empty() && !whole_m) {
+									for (std::unordered_set<std::string>::const_iterator fit = mf.begin(); fit != mf.end(); ++fit) {
+										info->written_fields[cv].insert(*fit);
+									}
+									field_framed_vars.insert(cv);
+								} else if (cp.is_mut_ref || whole_m) {
+									info->whole_written.insert(cv);
+								} else if (unwrap_ref(cp.type).kind == TY_SLICE && cp.mutates_slice) {
+									info->slice_elem_only.insert(cv);
+								}
+							}
+						}
+						for (size_t mi = 0; mi < st_i->modified_vars.size(); mi++) {
+							if (!st_i->modified_vars[mi].empty() && field_framed_vars.count(st_i->modified_vars[mi]) == 0) {
+								info->whole_written.insert(st_i->modified_vars[mi]);
+							}
+						}
+						break;
+					}
+					case ST_SEQ:
+					case ST_BRANCH:
+					case ST_NONDET_BRANCH:
+					case ST_OOM_CHECK:
+					case ST_LOOP:
+						analyze_loop_writes(st_i->body, info);
+						analyze_loop_writes(st_i->else_body, info);
+						break;
+					default:
+						break;
+					}
+				}
+			};
+
+		LoopWriteInfo write_info;
+		analyze_loop_writes(s->body, &write_info);
+		VarEnv pre_loop_env = st->var_env;
+
+		auto apply_loop_frame = [&](SymState *dst, const std::string &mv, const Type &mt, const ExprPtr &new_v) {
+			if (!new_v || write_info.whole_written.count(mv) > 0) return;
+			VarEnv::const_iterator pit = pre_loop_env.find(mv);
+			if (pit == pre_loop_env.end() || !pit->second) return;
+			ExprPtr pre_v = pit->second;
+			const Type &ut = unwrap_ref(mt.kind != TY_UNIT ? mt : new_v->type);
+			if (ut.kind == TY_STRUCT) {
+				std::unordered_map<std::string, std::unordered_set<std::string>>::const_iterator wfit = write_info.written_fields.find(mv);
+				if (wfit != write_info.written_fields.end() && !wfit->second.empty()) {
+					const StructDef *sd = prog.find_struct(ut.name);
+					if (sd) {
+						for (size_t fi = 0; fi < sd->fields.size(); fi++) {
+							const FieldDef &fd = sd->fields[fi];
+							if (wfit->second.count(fd.name) > 0) continue;
+							if (!is_field_needed_for_frame(sd->name, fd.name)) continue;
+							ExprPtr nf = make_struct_get(new_v, fd.name, fd.type, eff_pos);
+							ExprPtr pf = make_struct_get(pre_v, fd.name, fd.type, eff_pos);
+							dst->add_assume(make_binary(BOP_EQ, nf, pf, Type::make_bool(), false, eff_pos));
+						}
+					}
+				}
+			} else if ((ut.kind == TY_SLICE || ut.kind == TY_DYN_ARRAY) && write_info.slice_elem_only.count(mv) > 0) {
+				dst->add_assume(make_binary(BOP_EQ, make_slice_len(new_v, eff_pos), make_slice_len(pre_v, eff_pos), Type::make_bool(), false, eff_pos));
+				if (ut.kind == TY_DYN_ARRAY) {
+					dst->add_assume(make_binary(BOP_EQ, make_slice_cap(new_v, eff_pos), make_slice_cap(pre_v, eff_pos), Type::make_bool(), false, eff_pos));
+				}
+			}
+		};
+
 		SymState step_st = *st;
 		step_st.local_assumes.clear();
 		step_st.returned = false;
@@ -1013,7 +1256,8 @@ struct VcGenerator {
 
 		for (size_t i = 0; i < mod_vars.size(); i++) {
 			const std::string &mv = mod_vars[i];
-			havoc_var(&step_st, mv, mod_types[mv], "loop_", eff_pos);
+			ExprPtr hv = havoc_var(&step_st, mv, mod_types[mv], "loop_", eff_pos);
+			apply_loop_frame(&step_st, mv, mod_types[mv], hv);
 		}
 
 		for (size_t i = 0; i < s->invariants.size(); i++) {
@@ -1099,7 +1343,8 @@ struct VcGenerator {
 
 		for (size_t i = 0; i < mod_vars.size(); i++) {
 			const std::string &mv = mod_vars[i];
-			havoc_var(st, mv, mod_types[mv], "post_", eff_pos);
+			ExprPtr hv = havoc_var(st, mv, mod_types[mv], "post_", eff_pos);
+			apply_loop_frame(st, mv, mod_types[mv], hv);
 		}
 		for (size_t i = 0; i < s->invariants.size(); i++) {
 			if (!s->invariants[i]) continue;
@@ -1193,6 +1438,50 @@ struct VcGenerator {
 			emit_vc(ob, goal, *st);
 		}
 
+		if (s->callee == fn.name) {
+			if (!fn.decreases.empty()) {
+				std::vector<ExprPtr> dec_entry;
+				std::vector<ExprPtr> dec_rec;
+				dec_entry.reserve(fn.decreases.size());
+				dec_rec.reserve(fn.decreases.size());
+				for (size_t di = 0; di < fn.decreases.size(); di++) {
+					ExprPtr de = subst_expr(fn.decreases[di], old_env, old_env);
+					ExprPtr dr = subst_expr(fn.decreases[di], callee_pre_env, callee_pre_env);
+					dec_entry.push_back(de);
+					dec_rec.push_back(dr);
+					if (de) {
+						Obligation ob;
+						ob.kind = OB_DECREASES;
+						ob.proc_name = proc_display_name();
+						ob.pos = eff_pos;
+						ob.label = "recursive decreases non-negative: " + expr_to_string(fn.decreases[di]);
+						emit_vc(ob, make_ge_zero(de, eff_pos), *st);
+					}
+				}
+				ExprPtr lex_dec = make_bool(false, eff_pos);
+				for (size_t idx = fn.decreases.size(); idx > 0; idx--) {
+					size_t di = idx - 1;
+					ExprPtr lt_i = make_strictly_less(dec_rec[di], dec_entry[di], eff_pos);
+					ExprPtr ge0_i = make_ge_zero(dec_rec[di], eff_pos);
+					ExprPtr step_i = is_lit_true(ge0_i)
+						? lt_i
+						: make_binary(BOP_AND, lt_i, ge0_i, Type::make_bool(), false, eff_pos);
+					if (is_lit_false(lex_dec)) {
+						lex_dec = step_i;
+					} else {
+						ExprPtr eq_i = make_binary(BOP_EQ, dec_rec[di], dec_entry[di], Type::make_bool(), false, eff_pos);
+						lex_dec = make_binary(BOP_OR, step_i, make_binary(BOP_AND, eq_i, lex_dec, Type::make_bool(), false, eff_pos), Type::make_bool(), false, eff_pos);
+					}
+				}
+				Obligation ob;
+				ob.kind = OB_DECREASES;
+				ob.proc_name = proc_display_name();
+				ob.pos = eff_pos;
+				ob.label = "recursive call decreases strictly: " + expr_to_string(fn.decreases[0]);
+				emit_vc(ob, lex_dec, *st);
+			}
+		}
+
 		if (callee->is_pure_ghost_spec() && callee->spec_body && !s->call_rets.empty() && !s->call_rets[0].empty()) {
 			Type rt = !callee->returns.empty() ? callee->returns[0].type : callee->spec_body->type;
 			ExprPtr call_e = make_spec_call(s->callee, eval_args, rt, eff_pos);
@@ -1208,21 +1497,69 @@ struct VcGenerator {
 
 		for (size_t i = 0; i < callee->params.size() && i < s->call_args.size(); i++) {
 			const Param &cp = callee->params[i];
-			bool is_mut = !callee->is_pure && (cp.is_mut_ref ||
-				str_vec_contains(callee->modifies, cp.name) ||
-				str_vec_contains(callee->grows, cp.name));
+			bool whole_mut = str_vec_contains(callee->modifies, cp.name) || str_vec_contains(callee->grows, cp.name);
+			std::unordered_set<std::string> field_muts;
+			for (size_t mfi = 0; mfi < callee->modifies_fields.size(); mfi++) {
+				if (callee->modifies_fields[mfi].first == cp.name) {
+					field_muts.insert(callee->modifies_fields[mfi].second);
+				}
+			}
+			bool is_slice_param = (unwrap_ref(cp.type).kind == TY_SLICE);
+			bool is_slice_mut = is_slice_param && cp.mutates_slice;
+			bool is_mut = !callee->is_pure && (cp.is_mut_ref || whole_mut || !field_muts.empty() || is_slice_mut);
 			if (!is_mut) continue;
+			ExprPtr pre_arg = (i < eval_args.size()) ? eval_args[i] : nullptr;
+			ExprPtr fv = nullptr;
 			if (s->call_args[i] && s->call_args[i]->kind == EX_VAR && !s->call_args[i]->name.empty()) {
 				const std::string &caller_var = s->call_args[i]->name;
-				ExprPtr fv = havoc_var(st, caller_var, cp.type, "mut_", eff_pos);
+				fv = havoc_var(st, caller_var, cp.type, "mut_", eff_pos);
 				havoced_caller_vars.insert(caller_var);
 				if (!cp.name.empty()) {
 					callee_post_env[cp.name] = fv;
 				}
 			} else if (!cp.name.empty()) {
-				ExprPtr fv = make_fresh_var(cp.name, "mut_", cp.type, eff_pos);
-				assume_type_invariants(st, fv, cp.type, 0);
-				callee_post_env[cp.name] = fv;
+				bool used_in_post = str_vec_contains(callee->grows, cp.name);
+				if (!used_in_post && !callee->postconditions.empty()) {
+					used_in_post = true;
+				}
+				if (!used_in_post && !callee->grows_exprs.empty()) {
+					used_in_post = true;
+				}
+				if (!used_in_post) {
+					for (size_t ri = 0; ri < callee->returns.size(); ri++) {
+						if (callee->returns[ri].refinement) {
+							used_in_post = true;
+							break;
+						}
+					}
+				}
+				if (used_in_post) {
+					fv = make_fresh_var(cp.name, "mut_", cp.type, eff_pos);
+					assume_type_invariants(st, fv, cp.type, 0);
+					callee_post_env[cp.name] = fv;
+				}
+			}
+			if (fv && !field_muts.empty() && !whole_mut && pre_arg && unwrap_ref(cp.type).kind == TY_STRUCT) {
+				const StructDef *sd = prog.find_struct(unwrap_ref(cp.type).name);
+				if (sd) {
+					for (size_t fi = 0; fi < sd->fields.size(); fi++) {
+						const FieldDef &fd = sd->fields[fi];
+						if (field_muts.count(fd.name) > 0) continue;
+						if (!is_field_needed_for_frame(sd->name, fd.name)) continue;
+						ExprPtr nf = make_struct_get(fv, fd.name, fd.type, eff_pos);
+						ExprPtr pf = make_struct_get(pre_arg, fd.name, fd.type, eff_pos);
+						st->add_assume(make_binary(BOP_EQ, nf, pf, Type::make_bool(), false, eff_pos));
+					}
+				}
+			}
+			if (fv && is_slice_param && !whole_mut && pre_arg) {
+				st->add_assume(make_binary(BOP_EQ, make_slice_len(fv, eff_pos), make_slice_len(pre_arg, eff_pos), Type::make_bool(), false, eff_pos));
+				if (cp.refinement) {
+					VarEnv renv = callee_post_env;
+					renv["it"] = fv;
+					if (!cp.name.empty()) renv[cp.name] = fv;
+					st->add_assume(subst_expr(cp.refinement, renv, callee_pre_env));
+				}
 			}
 		}
 
@@ -1630,6 +1967,11 @@ struct VcGenerator {
 		case ST_CALL:
 			exec_call(st, s);
 			break;
+		case ST_REVEAL:
+			if (!s->callee.empty() && !str_vec_contains(st->revealed_funcs, s->callee)) {
+				st->revealed_funcs.push_back(s->callee);
+			}
+			break;
 		case ST_RETURN: {
 			ExprPtr ret_val = nullptr;
 			if (s->expr) {
@@ -1667,7 +2009,103 @@ struct VcGenerator {
 		}
 	}
 
+	void check_spec_body_termination(const SymState &st, const ExprPtr &e) {
+		if (!e) return;
+		if (e->kind == EX_ITE && e->args.size() >= 3) {
+			check_spec_body_termination(st, e->args[0]);
+			ExprPtr cond = subst_expr(e->args[0], st.var_env, old_env);
+			SymState st_t = st;
+			if (cond) st_t.add_assume(cond);
+			check_spec_body_termination(st_t, e->args[1]);
+			SymState st_f = st;
+			if (cond) st_f.add_assume(make_unary(UOP_NOT, cond, Type::make_bool(), e->pos));
+			check_spec_body_termination(st_f, e->args[2]);
+			return;
+		}
+		if (e->kind == EX_BINARY && e->args.size() >= 2) {
+			if (e->bop == BOP_AND || e->bop == BOP_IMPLIES) {
+				check_spec_body_termination(st, e->args[0]);
+				ExprPtr lhs = subst_expr(e->args[0], st.var_env, old_env);
+				SymState st_r = st;
+				if (lhs) st_r.add_assume(lhs);
+				check_spec_body_termination(st_r, e->args[1]);
+				return;
+			}
+			if (e->bop == BOP_OR) {
+				check_spec_body_termination(st, e->args[0]);
+				ExprPtr lhs = subst_expr(e->args[0], st.var_env, old_env);
+				SymState st_r = st;
+				if (lhs) st_r.add_assume(make_unary(UOP_NOT, lhs, Type::make_bool(), e->pos));
+				check_spec_body_termination(st_r, e->args[1]);
+				return;
+			}
+		}
+		for (size_t i = 0; i < e->args.size(); i++) {
+			check_spec_body_termination(st, e->args[i]);
+		}
+		if (e->kind == EX_SPEC_CALL && e->field_or_callee == fn.name) {
+			SourcePos cpos = !e->pos.file.empty() ? e->pos : fn.pos;
+			if (!fn.decreases.empty()) {
+				VarEnv rec_env;
+				for (size_t pi = 0; pi < fn.params.size() && pi < e->args.size(); pi++) {
+					if (!fn.params[pi].name.empty()) {
+						rec_env[fn.params[pi].name] = subst_expr(e->args[pi], st.var_env, old_env);
+					}
+				}
+				std::vector<ExprPtr> dec_entry;
+				std::vector<ExprPtr> dec_rec;
+				dec_entry.reserve(fn.decreases.size());
+				dec_rec.reserve(fn.decreases.size());
+				for (size_t di = 0; di < fn.decreases.size(); di++) {
+					ExprPtr de = subst_expr(fn.decreases[di], old_env, old_env);
+					ExprPtr dr = subst_expr(fn.decreases[di], rec_env, rec_env);
+					dec_entry.push_back(de);
+					dec_rec.push_back(dr);
+					if (de) {
+						Obligation ob;
+						ob.kind = OB_DECREASES;
+						ob.pos = cpos;
+						ob.proc_name = proc_display_name();
+						ob.label = "recursive decreases non-negative: " + expr_to_string(fn.decreases[di]);
+						emit_vc(ob, make_ge_zero(de, cpos), st);
+					}
+				}
+				ExprPtr lex_dec = make_bool(false, cpos);
+				for (size_t idx = fn.decreases.size(); idx > 0; idx--) {
+					size_t di = idx - 1;
+					ExprPtr lt_i = make_strictly_less(dec_rec[di], dec_entry[di], cpos);
+					ExprPtr ge0_i = make_ge_zero(dec_rec[di], cpos);
+					ExprPtr step_i = is_lit_true(ge0_i)
+						? lt_i
+						: make_binary(BOP_AND, lt_i, ge0_i, Type::make_bool(), false, cpos);
+					if (is_lit_false(lex_dec)) {
+						lex_dec = step_i;
+					} else {
+						ExprPtr eq_i = make_binary(BOP_EQ, dec_rec[di], dec_entry[di], Type::make_bool(), false, cpos);
+						lex_dec = make_binary(BOP_OR, step_i, make_binary(BOP_AND, eq_i, lex_dec, Type::make_bool(), false, cpos), Type::make_bool(), false, cpos);
+					}
+				}
+				{
+					Obligation ob;
+					ob.kind = OB_DECREASES;
+					ob.pos = cpos;
+					ob.proc_name = proc_display_name();
+					ob.label = "recursive call decreases strictly: " + expr_to_string(fn.decreases[0]);
+					emit_vc(ob, lex_dec, st);
+				}
+			} else {
+				Obligation ob;
+				ob.kind = OB_DECREASES;
+				ob.pos = cpos;
+				ob.proc_name = proc_display_name();
+				ob.label = "recursive #pure procedure requires #decreases termination measure";
+				emit_vc(ob, make_bool(false, cpos), st);
+			}
+		}
+	}
+
 	void run() {
+		init_fn_read_fields();
 		SymState st;
 
 		for (size_t i = 0; i < fn.params.size(); i++) {
@@ -1717,6 +2155,13 @@ struct VcGenerator {
 			st.add_assume(subst_expr(fn.preconditions[i], st.var_env, old_env));
 		}
 
+		if (fn.is_pure_ghost_spec()) {
+			if (fn.spec_body) {
+				check_spec_body_termination(st, fn.spec_body);
+			}
+			return;
+		}
+
 		if (fn.body) {
 			exec_stmt(&st, fn.body);
 		}
@@ -1737,7 +2182,10 @@ void generate_vcs(
 	if (!out) {
 		return;
 	}
-	if (fn.is_pure_ghost_spec() || fn.is_trusted || !fn.is_target) {
+	if (fn.is_trusted || !fn.is_target) {
+		return;
+	}
+	if (fn.is_pure_ghost_spec() && !fn.spec_body) {
 		return;
 	}
 	vcgen_impl::VcGenerator gen(prog, fn, out);

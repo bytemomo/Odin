@@ -296,6 +296,13 @@ static ExprPtr subst_var(const ExprPtr &e, const std::string &var_name, const Ex
 				copy->args.push_back(subst_var(e->args[i], var_name, repl));
 			}
 		}
+		if (!copy->triggers.empty() && e->binder != var_name) {
+			for (size_t ti = 0; ti < copy->triggers.size(); ti++) {
+				for (size_t tj = 0; tj < copy->triggers[ti].size(); tj++) {
+					copy->triggers[ti][tj] = subst_var(copy->triggers[ti][tj], var_name, repl);
+				}
+			}
+		}
 		return copy;
 	}
 	default: {
@@ -337,6 +344,15 @@ static ExprPtr subst_map_expr(const ExprPtr &e, const std::unordered_map<std::st
 				copy->args.push_back(subst_map_expr(e->args[i], sub_env));
 			} else {
 				copy->args.push_back(subst_map_expr(e->args[i], env));
+			}
+		}
+		if (!copy->triggers.empty()) {
+			std::unordered_map<std::string, ExprPtr> sub_env = env;
+			sub_env.erase(e->binder);
+			for (size_t ti = 0; ti < copy->triggers.size(); ti++) {
+				for (size_t tj = 0; tj < copy->triggers[ti].size(); tj++) {
+					copy->triggers[ti][tj] = subst_map_expr(copy->triggers[ti][tj], sub_env);
+				}
 			}
 		}
 		return copy;
@@ -2312,6 +2328,19 @@ struct Lowerer {
 				q->args.push_back(body);
 			}
 
+			if (vn->triggers.count > 0) {
+				for (isize ti = 0; ti < vn->triggers.count; ti++) {
+					std::vector<ExprPtr> grp;
+					for (isize tj = 0; tj < vn->triggers[ti].count; tj++) {
+						ExprPtr te = lower_expr(ctx, vn->triggers[ti][tj], nullptr, stmts);
+						if (te) grp.push_back(te);
+					}
+					if (!grp.empty()) {
+						q->triggers.push_back(std::move(grp));
+					}
+				}
+			}
+
 			if (had_prev) {
 				ctx->local_vars[bname] = prev_t;
 				ctx->local_odin_types[bname] = prev_ot;
@@ -2342,7 +2371,8 @@ struct Lowerer {
 			return lower_expr(ctx, vn->arg0, expected_t, stmts);
 		case ::VerifyExpr_Assert:
 		case ::VerifyExpr_Assume:
-			report_error(pos, "#assert/#assume cannot be used as a value expression");
+		case ::VerifyExpr_Reveal:
+			report_error(pos, "#assert/#assume/#reveal cannot be used as a value expression");
 			return make_bool(true, pos);
 		case ::VerifyExpr_None:
 			break;
@@ -6036,6 +6066,19 @@ struct Lowerer {
 
 		::VerifyExprNode *vn = ::verify_get_ast_expr(expr);
 		if (vn != nullptr) {
+			if (vn->kind == ::VerifyExpr_Reveal) {
+				if (vn->arg0 != nullptr) {
+					::Entity *re = ::entity_of_node(::unparen_expr(vn->arg0));
+					if (re != nullptr && re->kind == ::Entity_Procedure) {
+						StmtPtr rs = std::make_shared<Stmt>();
+						rs->kind = ST_REVEAL;
+						rs->pos = pos;
+						rs->callee = get_or_assign_proc_name(re);
+						out->push_back(rs);
+					}
+				}
+				return;
+			}
 			if (vn->kind == ::VerifyExpr_Assert) {
 				bool prev = ctx->in_contract;
 				ctx->in_contract = true;
@@ -8945,6 +8988,177 @@ struct Lowerer {
 		}
 	}
 
+	enum SliceScanMode {
+		SLICE_SCAN_READ_VALUE = 0,
+		SLICE_SCAN_READ_ONLY_REF = 1,
+		SLICE_SCAN_WRITE_LVALUE = 2,
+	};
+
+	bool is_readonly_slice_callee(::Ast *proc_expr) {
+		if (proc_expr == nullptr) return false;
+		::Ast *u = ::unparen_expr(proc_expr);
+		if (u == nullptr) return false;
+		if (u->kind == ::Ast_Ident) {
+			std::string nm = odin_str(u->Ident.token.string);
+			if (nm == "len" || nm == "cap") return true;
+			::Entity *ce = ::entity_of_node(u);
+			if (ce != nullptr && is_pure_or_spec_callee(ce)) return true;
+		} else if (u->kind == ::Ast_SelectorExpr) {
+			::Entity *ce = ::entity_of_node(u);
+			if (ce != nullptr && is_pure_or_spec_callee(ce)) return true;
+			if (u->SelectorExpr.selector != nullptr && u->SelectorExpr.selector->kind == ::Ast_Ident) {
+				std::string fnm = odin_str(u->SelectorExpr.selector->Ident.token.string);
+				if (fnm == "clone" || fnm == "equal" || fnm == "contains" || fnm == "linear_search" || fnm == "binary_search") {
+					if (u->SelectorExpr.expr != nullptr && u->SelectorExpr.expr->kind == ::Ast_Ident) {
+						std::string pnm = odin_str(u->SelectorExpr.expr->Ident.token.string);
+						if (pnm == "slice" || pnm == "bytes") return true;
+					}
+				}
+			}
+		}
+		return false;
+	}
+
+	bool ast_may_mutate_slice_param(::Ast *node, ::Entity *param_ent, SliceScanMode mode) {
+		if (node == nullptr || param_ent == nullptr) return false;
+		switch (node->kind) {
+		case ::Ast_Ident:
+			if (::entity_of_node(node) == param_ent) {
+				return mode != SLICE_SCAN_READ_ONLY_REF;
+			}
+			return false;
+		case ::Ast_ParenExpr:
+			return ast_may_mutate_slice_param(node->ParenExpr.expr, param_ent, mode);
+		case ::Ast_IndexExpr: {
+			SliceScanMode base_mode = (mode == SLICE_SCAN_WRITE_LVALUE) ? SLICE_SCAN_WRITE_LVALUE : SLICE_SCAN_READ_ONLY_REF;
+			if (ast_may_mutate_slice_param(node->IndexExpr.expr, param_ent, base_mode)) return true;
+			return ast_may_mutate_slice_param(node->IndexExpr.index, param_ent, SLICE_SCAN_READ_VALUE);
+		}
+		case ::Ast_SelectorExpr: {
+			SliceScanMode base_mode = (mode == SLICE_SCAN_WRITE_LVALUE) ? SLICE_SCAN_WRITE_LVALUE : SLICE_SCAN_READ_VALUE;
+			return ast_may_mutate_slice_param(node->SelectorExpr.expr, param_ent, base_mode);
+		}
+		case ::Ast_UnaryExpr: {
+			if (node->UnaryExpr.op.kind == ::Token_And) {
+				return ast_may_mutate_slice_param(node->UnaryExpr.expr, param_ent, SLICE_SCAN_WRITE_LVALUE);
+			}
+			return ast_may_mutate_slice_param(node->UnaryExpr.expr, param_ent, SLICE_SCAN_READ_VALUE);
+		}
+		case ::Ast_BinaryExpr: {
+			bool is_nil_cmp = (node->BinaryExpr.op.kind == ::Token_CmpEq || node->BinaryExpr.op.kind == ::Token_NotEq);
+			SliceScanMode side_mode = is_nil_cmp ? SLICE_SCAN_READ_ONLY_REF : SLICE_SCAN_READ_VALUE;
+			if (ast_may_mutate_slice_param(node->BinaryExpr.left, param_ent, side_mode)) return true;
+			return ast_may_mutate_slice_param(node->BinaryExpr.right, param_ent, side_mode);
+		}
+		case ::Ast_CallExpr: {
+			if (ast_may_mutate_slice_param(node->CallExpr.proc, param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			SliceScanMode arg_mode = is_readonly_slice_callee(node->CallExpr.proc) ? SLICE_SCAN_READ_ONLY_REF : SLICE_SCAN_READ_VALUE;
+			for (isize i = 0; i < node->CallExpr.args.count; i++) {
+				::Ast *a = node->CallExpr.args[i];
+				if (a != nullptr && a->kind == ::Ast_FieldValue) a = a->FieldValue.value;
+				if (ast_may_mutate_slice_param(a, param_ent, arg_mode)) return true;
+			}
+			return false;
+		}
+		case ::Ast_SliceExpr:
+			if (ast_may_mutate_slice_param(node->SliceExpr.expr, param_ent, SLICE_SCAN_WRITE_LVALUE)) return true;
+			if (ast_may_mutate_slice_param(node->SliceExpr.low, param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			return ast_may_mutate_slice_param(node->SliceExpr.high, param_ent, SLICE_SCAN_READ_VALUE);
+		case ::Ast_AssignStmt:
+			for (isize i = 0; i < node->AssignStmt.lhs.count; i++) {
+				if (ast_may_mutate_slice_param(node->AssignStmt.lhs[i], param_ent, SLICE_SCAN_WRITE_LVALUE)) return true;
+			}
+			for (isize i = 0; i < node->AssignStmt.rhs.count; i++) {
+				if (ast_may_mutate_slice_param(node->AssignStmt.rhs[i], param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			}
+			return false;
+		case ::Ast_ValueDecl:
+			for (isize i = 0; i < node->ValueDecl.values.count; i++) {
+				if (ast_may_mutate_slice_param(node->ValueDecl.values[i], param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			}
+			return false;
+		case ::Ast_BlockStmt:
+			for (isize i = 0; i < node->BlockStmt.stmts.count; i++) {
+				if (ast_may_mutate_slice_param(node->BlockStmt.stmts[i], param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			}
+			return false;
+		case ::Ast_IfStmt:
+			if (ast_may_mutate_slice_param(node->IfStmt.init, param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			if (ast_may_mutate_slice_param(node->IfStmt.cond, param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			if (ast_may_mutate_slice_param(node->IfStmt.body, param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			return ast_may_mutate_slice_param(node->IfStmt.else_stmt, param_ent, SLICE_SCAN_READ_VALUE);
+		case ::Ast_WhenStmt:
+			if (ast_may_mutate_slice_param(node->WhenStmt.body, param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			return ast_may_mutate_slice_param(node->WhenStmt.else_stmt, param_ent, SLICE_SCAN_READ_VALUE);
+		case ::Ast_ForStmt:
+			if (ast_may_mutate_slice_param(node->ForStmt.init, param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			if (ast_may_mutate_slice_param(node->ForStmt.cond, param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			if (ast_may_mutate_slice_param(node->ForStmt.post, param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			return ast_may_mutate_slice_param(node->ForStmt.body, param_ent, SLICE_SCAN_READ_VALUE);
+		case ::Ast_RangeStmt: {
+			bool by_ref = (node->RangeStmt.vals.count > 0 && node->RangeStmt.vals[0] != nullptr &&
+			               node->RangeStmt.vals[0]->kind == ::Ast_UnaryExpr &&
+			               node->RangeStmt.vals[0]->UnaryExpr.op.kind == ::Token_And);
+			if (ast_may_mutate_slice_param(node->RangeStmt.expr, param_ent, by_ref ? SLICE_SCAN_WRITE_LVALUE : SLICE_SCAN_READ_ONLY_REF)) return true;
+			return ast_may_mutate_slice_param(node->RangeStmt.body, param_ent, SLICE_SCAN_READ_VALUE);
+		}
+		case ::Ast_SwitchStmt:
+			if (ast_may_mutate_slice_param(node->SwitchStmt.init, param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			if (ast_may_mutate_slice_param(node->SwitchStmt.tag, param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			return ast_may_mutate_slice_param(node->SwitchStmt.body, param_ent, SLICE_SCAN_READ_VALUE);
+		case ::Ast_TypeSwitchStmt:
+			if (ast_may_mutate_slice_param(node->TypeSwitchStmt.tag, param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			return ast_may_mutate_slice_param(node->TypeSwitchStmt.body, param_ent, SLICE_SCAN_READ_VALUE);
+		case ::Ast_CaseClause:
+			for (isize i = 0; i < node->CaseClause.list.count; i++) {
+				if (ast_may_mutate_slice_param(node->CaseClause.list[i], param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			}
+			for (isize i = 0; i < node->CaseClause.stmts.count; i++) {
+				if (ast_may_mutate_slice_param(node->CaseClause.stmts[i], param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			}
+			return false;
+		case ::Ast_ReturnStmt:
+			for (isize i = 0; i < node->ReturnStmt.results.count; i++) {
+				if (ast_may_mutate_slice_param(node->ReturnStmt.results[i], param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			}
+			return false;
+		case ::Ast_DeferStmt:
+			return ast_may_mutate_slice_param(node->DeferStmt.stmt, param_ent, SLICE_SCAN_READ_VALUE);
+		case ::Ast_ExprStmt:
+			return ast_may_mutate_slice_param(node->ExprStmt.expr, param_ent, SLICE_SCAN_READ_VALUE);
+		case ::Ast_TernaryIfExpr:
+			if (ast_may_mutate_slice_param(node->TernaryIfExpr.cond, param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			if (ast_may_mutate_slice_param(node->TernaryIfExpr.x, param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			return ast_may_mutate_slice_param(node->TernaryIfExpr.y, param_ent, SLICE_SCAN_READ_VALUE);
+		case ::Ast_TypeCast:
+			return ast_may_mutate_slice_param(node->TypeCast.expr, param_ent, SLICE_SCAN_READ_VALUE);
+		case ::Ast_AutoCast:
+			return ast_may_mutate_slice_param(node->AutoCast.expr, param_ent, SLICE_SCAN_READ_VALUE);
+		case ::Ast_DerefExpr:
+			return ast_may_mutate_slice_param(node->DerefExpr.expr, param_ent, SLICE_SCAN_READ_VALUE);
+		case ::Ast_CompoundLit:
+			for (isize i = 0; i < node->CompoundLit.elems.count; i++) {
+				::Ast *el = node->CompoundLit.elems[i];
+				if (el != nullptr && el->kind == ::Ast_FieldValue) el = el->FieldValue.value;
+				if (ast_may_mutate_slice_param(el, param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			}
+			return false;
+		case ::Ast_OrReturnExpr:
+			return ast_may_mutate_slice_param(node->OrReturnExpr.expr, param_ent, SLICE_SCAN_READ_VALUE);
+		case ::Ast_OrElseExpr:
+			if (ast_may_mutate_slice_param(node->OrElseExpr.x, param_ent, SLICE_SCAN_READ_VALUE)) return true;
+			return ast_may_mutate_slice_param(node->OrElseExpr.y, param_ent, SLICE_SCAN_READ_VALUE);
+		case ::Ast_OrBranchExpr:
+			return ast_may_mutate_slice_param(node->OrBranchExpr.expr, param_ent, SLICE_SCAN_READ_VALUE);
+		case ::Ast_TypeAssertion:
+			return ast_may_mutate_slice_param(node->TypeAssertion.expr, param_ent, SLICE_SCAN_READ_VALUE);
+		case ::Ast_ProcLit:
+			return ast_may_mutate_slice_param(node->ProcLit.body, param_ent, SLICE_SCAN_READ_VALUE);
+		default:
+			return false;
+		}
+	}
+
 	uint32_t eval_const_u32(::Ast *expr, uint32_t fallback) {
 		if (expr == nullptr) return fallback;
 		::TypeAndValue tav = ::type_and_value_of_expr(expr);
@@ -8981,7 +9195,11 @@ struct Lowerer {
 			fn.is_trusted = cl->is_trusted;
 			fn.is_pure = cl->is_pure;
 			fn.is_ghost = cl->is_ghost;
+			fn.is_opaque = cl->is_opaque;
 			fn.check_oom = cl->is_oom;
+			if (cl->has_fuel) {
+				fn.fuel = cl->fuel;
+			}
 		}
 		if (::verify_is_ghost_entity(e) || (proc_lit != nullptr && ::verify_is_ghost_ast(proc_lit))) {
 			fn.is_ghost = true;
@@ -9019,6 +9237,23 @@ struct Lowerer {
 					::Type *pbt = ::base_type(pv->type);
 					p.is_mut_ref = (pbt != nullptr && pbt->kind == ::Type_Pointer);
 					p.is_ghost = ::verify_is_ghost_entity(pv);
+					if (pbt != nullptr && pbt->kind == ::Type_Slice && !fn.is_pure) {
+						bool is_known_readonly_stdlib = false;
+						if (e->pkg != nullptr && odin_str(e->pkg->name) == "endian") {
+							std::string base_fn = odin_str(e->token.string);
+							if (base_fn.rfind("get_", 0) == 0 || base_fn.rfind("unchecked_get_", 0) == 0) {
+								is_known_readonly_stdlib = true;
+							}
+						}
+						if (is_known_readonly_stdlib) {
+							p.mutates_slice = false;
+						} else if (fn.is_trusted || !fn.has_body || proc_lit == nullptr ||
+						    proc_lit->kind != ::Ast_ProcLit || proc_lit->ProcLit.body == nullptr) {
+							p.mutates_slice = true;
+						} else {
+							p.mutates_slice = ast_may_mutate_slice_param(proc_lit->ProcLit.body, pv, SLICE_SCAN_READ_VALUE);
+						}
+					}
 					sig_ctx.local_vars[pn] = p.type;
 					sig_ctx.local_odin_types[pn] = pv->type;
 					fn.params.push_back(std::move(p));
@@ -9146,8 +9381,18 @@ struct Lowerer {
 					ExprPtr de = lower_expr(&ctx, item.expr, nullptr, &dummy);
 					if (de) prog->funcs[fn_idx].decreases.push_back(de);
 				} else if (item.kind == ::VerifyClause_Mut) {
-					PtrArgTarget mt = extract_ptr_arg_target(&ctx, item.expr, nullptr, &dummy, make_ast_pos(item.expr), false);
-					if (!mt.root_var.empty()) prog->funcs[fn_idx].modifies.push_back(mt.root_var);
+					::Ast *mu = ::unparen_expr(item.expr);
+					if (mu != nullptr && mu->kind == ::Ast_SelectorExpr &&
+					    mu->SelectorExpr.expr != nullptr && mu->SelectorExpr.selector != nullptr &&
+					    ::unparen_expr(mu->SelectorExpr.expr)->kind == ::Ast_Ident &&
+					    mu->SelectorExpr.selector->kind == ::Ast_Ident) {
+						std::string root = odin_str(::unparen_expr(mu->SelectorExpr.expr)->Ident.token.string);
+						std::string fld = odin_str(mu->SelectorExpr.selector->Ident.token.string);
+						prog->funcs[fn_idx].modifies_fields.push_back(std::make_pair(root, fld));
+					} else {
+						PtrArgTarget mt = extract_ptr_arg_target(&ctx, item.expr, nullptr, &dummy, make_ast_pos(item.expr), false);
+						if (!mt.root_var.empty()) prog->funcs[fn_idx].modifies.push_back(mt.root_var);
+					}
 				} else if (item.kind == ::VerifyClause_Grows) {
 					PtrArgTarget gt = extract_ptr_arg_target(&ctx, item.expr, nullptr, &dummy, make_ast_pos(item.expr), false);
 					if (!gt.root_var.empty()) prog->funcs[fn_idx].grows.push_back(gt.root_var);

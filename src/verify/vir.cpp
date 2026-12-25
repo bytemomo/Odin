@@ -241,6 +241,19 @@ static void canon_expr(const ExprPtr &e, std::string *out) {
 	for (size_t i = 0; i < e->args.size(); i++) {
 		canon_expr(e->args[i], out);
 	}
+	if (!e->triggers.empty()) {
+		out->append("T[");
+		append_u64(out, (uint64_t)e->triggers.size());
+		out->push_back(':');
+		for (size_t i = 0; i < e->triggers.size(); i++) {
+			out->push_back('(');
+			for (size_t j = 0; j < e->triggers[i].size(); j++) {
+				canon_expr(e->triggers[i][j], out);
+			}
+			out->push_back(')');
+		}
+		out->push_back(']');
+	}
 	out->append("])");
 }
 
@@ -325,6 +338,7 @@ static void canon_param(const Param &p, std::string *out) {
 	canon_type(p.type, out);
 	append_bool(out, p.is_mut_ref);
 	append_bool(out, p.is_ghost);
+	append_bool(out, p.mutates_slice);
 	canon_expr(p.refinement, out);
 	out->push_back(')');
 }
@@ -425,6 +439,11 @@ struct DepCollector {
 		for (size_t i = 0; i < e->args.size(); i++) {
 			visit_expr(e->args[i]);
 		}
+		for (size_t i = 0; i < e->triggers.size(); i++) {
+			for (size_t j = 0; j < e->triggers[i].size(); j++) {
+				visit_expr(e->triggers[i][j]);
+			}
+		}
 	}
 
 	void visit_stmt(const StmtPtr &s) {
@@ -434,8 +453,8 @@ struct DepCollector {
 		if (s->kind == ST_ASSERT) {
 			visit_expr(s->obligation.formula);
 		}
-		if (s->kind == ST_CALL) {
-			visit_callee(s->callee, false);
+		if (s->kind == ST_CALL || s->kind == ST_REVEAL) {
+			visit_callee(s->callee, s->kind == ST_REVEAL);
 		}
 		for (size_t i = 0; i < s->body.size(); i++) {
 			visit_stmt(s->body[i]);
@@ -828,13 +847,22 @@ std::string hash_func_contract(const Func &fn) {
 	for (size_t i = 0; i < fn.decreases.size(); i++) {
 		vir_impl::canon_expr(fn.decreases[i], &buf);
 	}
+	buf.append("]MF[");
+	vir_impl::append_u64(&buf, (uint64_t)fn.modifies_fields.size());
+	buf.push_back(':');
+	for (size_t i = 0; i < fn.modifies_fields.size(); i++) {
+		vir_impl::append_str(&buf, fn.modifies_fields[i].first);
+		vir_impl::append_str(&buf, fn.modifies_fields[i].second);
+	}
 	buf.append("]FLAGS(");
 	vir_impl::append_bool(&buf, fn.is_wrapping);
 	vir_impl::append_bool(&buf, fn.is_no_overflow);
 	vir_impl::append_bool(&buf, fn.is_trusted);
 	vir_impl::append_bool(&buf, fn.is_pure);
 	vir_impl::append_bool(&buf, fn.is_ghost);
+	vir_impl::append_bool(&buf, fn.is_opaque);
 	vir_impl::append_bool(&buf, fn.check_oom);
+	vir_impl::append_u64(&buf, (uint64_t)fn.fuel);
 	buf.push_back(')');
 
 	if (fn.is_pure_ghost_spec()) {

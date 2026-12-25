@@ -42,10 +42,32 @@ static std::string odin_string_to_std(String s) {
 	return std::string((const char *)s.text, (size_t)s.len);
 }
 
+static bool is_recursive_pure_ghost_spec(const Func &fn) {
+	if (!fn.is_pure_ghost_spec() || !fn.spec_body) return false;
+	std::vector<const Expr *> stk;
+	std::unordered_set<const Expr *> vis;
+	stk.push_back(fn.spec_body.get());
+	while (!stk.empty()) {
+		const Expr *cur = stk.back();
+		stk.pop_back();
+		if (!cur || !vis.insert(cur).second) continue;
+		if (cur->kind == EX_SPEC_CALL && cur->field_or_callee == fn.name) {
+			return true;
+		}
+		for (size_t i = 0; i < cur->args.size(); i++) {
+			if (cur->args[i]) stk.push_back(cur->args[i].get());
+		}
+	}
+	return false;
+}
+
 static bool program_needs_z3(const Program &prog) {
 	for (size_t i = 0; i < prog.funcs.size(); i++) {
 		const Func &fn = prog.funcs[i];
-		if (!fn.is_target || fn.is_trusted || fn.is_pure_ghost_spec()) {
+		if (!fn.is_target || fn.is_trusted) {
+			continue;
+		}
+		if (fn.is_pure_ghost_spec() && !is_recursive_pure_ghost_spec(fn)) {
 			continue;
 		}
 		return true;
@@ -347,7 +369,7 @@ gb_internal int verify_run_checker(Checker *c) {
 	tasks.reserve(initial_func_count);
 	for (size_t i = 0; i < initial_func_count; i++) {
 		Func &fn = prog.funcs[i];
-		if (!fn.is_target || fn.is_trusted || fn.is_pure_ghost_spec()) {
+		if (!fn.is_target || fn.is_trusted || (fn.is_pure_ghost_spec() && !odin_verify::vir::driver_impl::is_recursive_pure_ghost_spec(fn))) {
 			fn.body.reset();
 			continue;
 		}

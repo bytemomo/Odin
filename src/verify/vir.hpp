@@ -234,6 +234,7 @@ struct Expr {
 	bool        range_inclusive;
 
 	std::vector<ExprPtr> args;
+	std::vector<std::vector<ExprPtr>> triggers;
 	uint64_t    max_len;
 	int         union_tag;
 
@@ -425,6 +426,7 @@ enum StmtKind {
 	ST_NONDET_BRANCH,
 	ST_OOM_CHECK,
 	ST_SORT,
+	ST_REVEAL,
 };
 
 struct Stmt;
@@ -460,8 +462,9 @@ struct Param {
 	Type        type;
 	bool        is_mut_ref;
 	bool        is_ghost;
+	bool        mutates_slice;
 	ExprPtr     refinement;
-	Param() : is_mut_ref(false), is_ghost(false) {}
+	Param() : is_mut_ref(false), is_ghost(false), mutates_slice(false) {}
 };
 
 struct FieldDef {
@@ -508,6 +511,7 @@ struct Func {
 	std::vector<ExprPtr>     preconditions;
 	std::vector<ExprPtr>     postconditions;
 	std::vector<std::string> modifies;
+	std::vector<std::pair<std::string, std::string>> modifies_fields;
 	std::vector<std::string> grows;
 	std::vector<ExprPtr>     grows_exprs;
 	std::vector<ExprPtr>     decreases;
@@ -516,17 +520,19 @@ struct Func {
 	bool                     is_trusted;
 	bool                     is_pure;
 	bool                     is_ghost;
+	bool                     is_opaque;
 	bool                     is_target;
 	bool                     is_strict;
 	bool                     check_oom;
 	bool                     has_body;
+	uint32_t                 fuel;
 	StmtPtr                  body;
 	ExprPtr                  spec_body;
 
 	Func()
 		: is_wrapping(false), is_no_overflow(false), is_trusted(false),
-		  is_pure(false), is_ghost(false), is_target(false), is_strict(false),
-		  check_oom(false), has_body(false) {}
+		  is_pure(false), is_ghost(false), is_opaque(false), is_target(false), is_strict(false),
+		  check_oom(false), has_body(false), fuel(2) {}
 
 	bool is_pure_ghost_spec() const {
 		return is_ghost && is_pure && postconditions.empty() && decreases.empty();
@@ -566,6 +572,7 @@ struct VC {
 	std::vector<std::pair<std::string, Type>> env;
 	std::vector<ExprPtr>     assumptions;
 	ExprPtr                  goal;
+	std::vector<std::string> revealed_funcs;
 };
 
 struct CounterexampleBinding {

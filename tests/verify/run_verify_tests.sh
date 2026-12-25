@@ -1642,4 +1642,47 @@ for ep in expected_procs:
 ' "$pb_neg_json" || fail "phaseB_neg validation failed: $pb_neg_json"
 pass "phaseB_neg (23/23 dependent-type soundness negatives refuted)"
 
+# Phase C: Auto-proving engine power (PLE, #opaque/#reveal, #trigger, framing, QF_BV bit-blast, readable models)
+out="$("$ODIN_BIN" verify "$SCRIPT_DIR/phaseC_pass" -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"
+echo "$out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "phaseC_pass failed: $out"
+"$ODIN_BIN" build "$SCRIPT_DIR/phaseC_pass" -verify -verify-z3="$Z3_LIB" -verify-no-cache -out:"$TMP_DIR/phaseC_pass_bin" >/dev/null
+"$TMP_DIR/phaseC_pass_bin" | grep -q "phaseC_pass OK" || fail "phaseC_pass runtime failed"
+pass "phaseC_pass (PLE eval_node induction, #fuel, #opaque/#reveal, #trigger, field/slice framing, QF_BV known_bits/MBA + erasure)"
+
+# Phase C: Negative soundness tests & readable Odin counterexample validation
+pc_neg_json="$("$ODIN_BIN" verify "$SCRIPT_DIR/phaseC_neg" -verify-z3="$Z3_LIB" -verify-no-cache -verify-format=json 2>&1 || true)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is False, d
+assert d["errors"] == 0, d
+expected = {
+    "bad_known_bits_and": ("refuted", "postcondition"),
+    "bad_rec_no_decreases": ("refuted", "assert"),
+    "bad_ghost_rec_no_decreases": ("refuted", "termination"),
+    "bad_rec_bad_decreases": ("refuted", "termination"),
+    "bad_fuel_zero": ("refuted", "assert"),
+    "bad_opaque_unrevealed": ("refuted", "assert"),
+    "bad_opaque_before_reveal": ("refuted", "assert"),
+    "bad_simplify_node": ("non_proved", "postcondition"),
+    "bad_mut_field_violation": ("refuted", "postcondition"),
+    "bad_slice_mut_caller_stale": ("refuted", "assert"),
+    "bad_slice_covariant_mut": ("refuted", "assert"),
+    "bad_loop_whole_assign": ("refuted", "postcondition"),
+}
+non_proved = [r for r in d["results"] if r["status"] != "proved"]
+for ep, (want_st, want_kind) in expected.items():
+    hits = [r for r in non_proved if r["proc"].endswith("." + ep) and r["kind"] == want_kind]
+    assert hits, (ep, [(r["proc"], r["status"], r["kind"]) for r in non_proved])
+    if want_st == "refuted":
+        assert any(r["status"] == "refuted" and len(r.get("model", [])) > 0 for r in hits), (ep, hits)
+kb_hit = [r for r in non_proved if r["proc"].endswith(".bad_known_bits_and")][0]
+kb_vals = " ".join(b["value"] for b in kb_hit["model"])
+assert "Known_Bits{" in kb_vals and "_" in kb_vals and "0x" in kb_vals, kb_hit["model"]
+mf_hit = [r for r in non_proved if r["proc"].endswith(".bad_mut_field_violation")][0]
+mf_names = {b["name"] for b in mf_hit["model"]}
+assert "r" in mf_names and not any("$is_nil" in n for n in mf_names), mf_hit["model"]
+' "$pc_neg_json" || fail "phaseC_neg validation failed: $pc_neg_json"
+pass "phaseC_neg (12/12 Phase C soundness negatives refuted + readable Odin counterexamples)"
+
 echo "ALL VERIFY TESTS PASSED!"

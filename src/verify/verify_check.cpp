@@ -969,6 +969,23 @@ gb_internal void verify_check_proc_clauses(CheckerContext *c, Entity *e, Ast *pr
 			case VerifyClause_Pure:
 			case VerifyClause_Ghost:
 			case VerifyClause_Oom:
+			case VerifyClause_Opaque:
+				break;
+			case VerifyClause_Fuel:
+				if (item.expr != nullptr) {
+					Operand fo = {};
+					check_expr_base(&pre_ctx, &fo, item.expr, nullptr);
+					if (fo.mode != Addressing_Constant || fo.value.kind != ExactValue_Integer) {
+						error(item.expr, "#fuel requires a constant non-negative integer");
+					} else {
+						i64 fv = exact_value_to_i64(fo.value);
+						if (fv < 0 || fv > 32) {
+							error(item.expr, "#fuel value must be between 0 and 32");
+						} else {
+							cl->fuel = (u32)fv;
+						}
+					}
+				}
 				break;
 			}
 		}
@@ -1121,6 +1138,14 @@ gb_internal bool verify_check_verify_expr(CheckerContext *c, Ast *node, Operand 
 
 		CheckerContext qctx = *c;
 		qctx.scope = qscope;
+		for (Array<Ast *> const &grp : vn->triggers) {
+			for (Ast *te : grp) {
+				if (te == nullptr) continue;
+				Operand to = {};
+				check_expr_base(&qctx, &to, te, nullptr);
+				verify_check_purity_expr(te);
+			}
+		}
 		Operand body = {};
 		check_expr_base(&qctx, &body, vn->arg0, nullptr);
 		if (body.mode != Addressing_Invalid && body.type != nullptr && !is_type_boolean(body.type)) {
@@ -1128,6 +1153,31 @@ gb_internal bool verify_check_verify_expr(CheckerContext *c, Ast *node, Operand 
 		}
 		o->mode = Addressing_Value;
 		o->type = t_bool;
+		o->expr = node;
+		return true;
+	}
+
+	case VerifyExpr_Reveal: {
+		if (vn->arg0 != nullptr) {
+			DeclInfo dummy = {};
+			verify_init_isolated_decl(&dummy, c->scope);
+			CheckerContext rctx = *c;
+			rctx.decl = &dummy;
+			Operand ro = {};
+			check_expr_base(&rctx, &ro, vn->arg0, nullptr);
+			verify_destroy_isolated_decl(&dummy);
+			Entity *re = entity_of_node(unparen_expr(vn->arg0));
+			if (re == nullptr || re->kind != Entity_Procedure) {
+				error(vn->arg0, "#reveal expects a #pure procedure name");
+			} else {
+				VerifyClauseList *rcl = verify_get_entity_clauses(re);
+				if (rcl == nullptr || !rcl->is_pure) {
+					error(vn->arg0, "#reveal target '%.*s' must be a #pure procedure", LIT(re->token.string));
+				}
+			}
+		}
+		o->mode = Addressing_NoValue;
+		o->type = t_invalid;
 		o->expr = node;
 		return true;
 	}
@@ -1247,12 +1297,12 @@ gb_internal bool verify_should_skip_codegen_ast(Ast *node) {
 		return true;
 	}
 	VerifyExprNode *vn = verify_get_ast_expr(node);
-	if (vn != nullptr && (vn->kind == VerifyExpr_Assert || vn->kind == VerifyExpr_Assume || vn->kind == VerifyExpr_Ghost)) {
+	if (vn != nullptr && (vn->kind == VerifyExpr_Assert || vn->kind == VerifyExpr_Assume || vn->kind == VerifyExpr_Ghost || vn->kind == VerifyExpr_Reveal)) {
 		return true;
 	}
 	if (node->kind == Ast_ExprStmt && node->ExprStmt.expr != nullptr) {
 		VerifyExprNode *evn = verify_get_ast_expr(node->ExprStmt.expr);
-		if (evn != nullptr && (evn->kind == VerifyExpr_Assert || evn->kind == VerifyExpr_Assume || evn->kind == VerifyExpr_Ghost)) {
+		if (evn != nullptr && (evn->kind == VerifyExpr_Assert || evn->kind == VerifyExpr_Assume || evn->kind == VerifyExpr_Ghost || evn->kind == VerifyExpr_Reveal)) {
 			return true;
 		}
 	}
@@ -1355,7 +1405,7 @@ gb_internal void verify_walk_proc_body(Ast *node, bool check_ghost, bool check_p
 	}
 	VerifyExprNode *vn = verify_get_ast_expr(node);
 	if (vn != nullptr) {
-		if (vn->kind == VerifyExpr_Assert || vn->kind == VerifyExpr_Assume || vn->kind == VerifyExpr_Ghost) {
+		if (vn->kind == VerifyExpr_Assert || vn->kind == VerifyExpr_Assume || vn->kind == VerifyExpr_Ghost || vn->kind == VerifyExpr_Reveal) {
 			return;
 		}
 		return;

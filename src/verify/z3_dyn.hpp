@@ -21,6 +21,8 @@ typedef void *Solver;
 typedef void *Model;
 typedef void *Params;
 typedef void *AstVector;
+typedef void *Pattern;
+typedef void *Tactic;
 typedef void *Constructor;
 typedef void *ConstructorList;
 typedef void (*ErrorHandler)(Context ctx, int code);
@@ -148,6 +150,13 @@ struct Api {
 
 	Ast (*mk_forall_const)(Context c, unsigned weight, unsigned num_bound, const App bound[], unsigned num_patterns, const Ast patterns[], Ast body);
 	Ast (*mk_exists_const)(Context c, unsigned weight, unsigned num_bound, const App bound[], unsigned num_patterns, const Ast patterns[], Ast body);
+	Pattern (*mk_pattern)(Context c, unsigned num_patterns, const Ast terms[]);
+
+	Tactic (*mk_tactic)(Context c, const char *name);
+	void (*tactic_inc_ref)(Context c, Tactic t);
+	void (*tactic_dec_ref)(Context c, Tactic t);
+	Tactic (*tactic_and_then)(Context c, Tactic t1, Tactic t2);
+	Solver (*mk_solver_from_tactic)(Context c, Tactic t);
 
 	Solver (*mk_solver)(Context c);
 	Solver (*mk_solver_for_logic)(Context c, Symbol logic);
@@ -214,7 +223,8 @@ struct Api {
 		mk_bvsdiv_no_overflow(nullptr), mk_bvneg_no_overflow(nullptr),
 		mk_bv2int(nullptr), mk_int2bv(nullptr),
 		mk_select(nullptr), mk_store(nullptr), mk_const_array(nullptr),
-		mk_forall_const(nullptr), mk_exists_const(nullptr),
+		mk_forall_const(nullptr), mk_exists_const(nullptr), mk_pattern(nullptr),
+		mk_tactic(nullptr), tactic_inc_ref(nullptr), tactic_dec_ref(nullptr), tactic_and_then(nullptr), mk_solver_from_tactic(nullptr),
 		mk_solver(nullptr), mk_solver_for_logic(nullptr), solver_inc_ref(nullptr),
 		solver_dec_ref(nullptr), solver_push(nullptr), solver_pop(nullptr), solver_reset(nullptr),
 		solver_assert(nullptr), solver_check(nullptr), solver_get_model(nullptr),

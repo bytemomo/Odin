@@ -186,6 +186,13 @@ static bool bind_all_symbols(Api *api, void *handle, const std::string &lib_path
 
 	LOAD_Z3(mk_forall_const, "Z3_mk_forall_const");
 	LOAD_Z3(mk_exists_const, "Z3_mk_exists_const");
+	LOAD_Z3(mk_pattern, "Z3_mk_pattern");
+
+	LOAD_Z3(mk_tactic, "Z3_mk_tactic");
+	LOAD_Z3(tactic_inc_ref, "Z3_tactic_inc_ref");
+	LOAD_Z3(tactic_dec_ref, "Z3_tactic_dec_ref");
+	LOAD_Z3(tactic_and_then, "Z3_tactic_and_then");
+	LOAD_Z3(mk_solver_from_tactic, "Z3_mk_solver_from_tactic");
 
 	LOAD_Z3(mk_solver, "Z3_mk_solver");
 	LOAD_Z3(mk_solver_for_logic, "Z3_mk_solver_for_logic");

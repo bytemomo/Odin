@@ -181,6 +181,29 @@ static U128 u128_twos_neg(U128 v, uint32_t w) {
 	return u128_mask_width(U128(nhi, nlo), w);
 }
 
+static std::string u128_to_odin_hex(U128 v) {
+	std::string raw = u128_to_hex(v);
+	if (raw.size() <= 6) return raw;
+	std::string digits = raw.substr(2);
+	std::string out = "0x";
+	size_t n = digits.size();
+	for (size_t i = 0; i < n; i++) {
+		if (i > 0 && ((n - i) % 4) == 0) {
+			out.push_back('_');
+		}
+		out.push_back(digits[i]);
+	}
+	return out;
+}
+
+static std::string short_type_display_name(const std::string &name) {
+	size_t dot = name.rfind('.');
+	if (dot != std::string::npos && dot + 1 < name.size()) {
+		return name.substr(dot + 1);
+	}
+	return name;
+}
+
 static std::string format_bv_value(const char *num_str, uint32_t width, bool is_signed) {
 	U128 v;
 	if (width > 128 || !parse_dec_to_u128(num_str, &v)) {
@@ -192,7 +215,7 @@ static std::string format_bv_value(const char *num_str, uint32_t width, bool is_
 		if (v.hi == 0 && v.lo < 16) {
 			return dec;
 		}
-		return dec + " (" + u128_to_hex(v) + ")";
+		return dec + " (" + u128_to_odin_hex(v) + ")";
 	}
 	if (u128_sign_bit(v, width)) {
 		U128 mag = u128_twos_neg(v, width);
@@ -200,13 +223,13 @@ static std::string format_bv_value(const char *num_str, uint32_t width, bool is_
 		if (mag.hi == 0 && mag.lo < 16) {
 			return dec;
 		}
-		return dec + " (" + u128_to_hex(v) + ")";
+		return dec + " (" + u128_to_odin_hex(v) + ")";
 	}
 	std::string dec = u128_to_dec(v);
 	if (v.hi == 0 && v.lo < 16) {
 		return dec;
 	}
-	return dec + " (" + u128_to_hex(v) + ")";
+	return dec + " (" + u128_to_odin_hex(v) + ")";
 }
 
 static std::string sanitize_filename(const std::string &s) {
@@ -430,11 +453,185 @@ struct SmtEncoder {
 	std::unordered_map<std::string, std::unordered_set<std::string>> used_struct_fields;
 	std::unordered_set<std::string> analyzed_specs;
 	std::unordered_set<std::string> analyzing_specs;
+	std::unordered_set<std::string> vc_revealed_funcs;
+	z3::Sort fuel_sort;
+	z3::Ast fuel_zero;
+	z3::FuncDecl fuel_succ;
+	std::unordered_map<std::string, z3::FuncDecl> fuel_uf_cache;
+	std::unordered_set<std::string> fuel_axioms_emitted;
+	std::unordered_map<std::string, bool> recursive_spec_cache;
+	bool encoding_fuel_body;
+	std::string encoding_fuel_fn;
+	z3::Ast encoding_fuel_k;
+	z3::FuncDecl encoding_fuel_decl;
+	int app_ak_cached;
+	int uninterp_dk_cached;
+	int select_dk_cached;
 
 	SmtEncoder(const z3::Api &z3api, const Program &p)
 		: api(z3api), prog(p), ctx(nullptr), solver(nullptr), qf_solver(nullptr), params(nullptr),
 		  has_error(false), in_vc_encode(false), quant_depth(0), bv_sort_kind(-1),
-		  in_old(false), has_shifted_quant(false), use_field_pruning(false) {}
+		  in_old(false), has_shifted_quant(false), use_field_pruning(false),
+		  fuel_sort(nullptr), fuel_zero(nullptr), fuel_succ(nullptr),
+		  encoding_fuel_body(false), encoding_fuel_k(nullptr), encoding_fuel_decl(nullptr),
+		  app_ak_cached(-1), uninterp_dk_cached(-1), select_dk_cached(-1) {}
+
+	bool is_recursive_spec(const Func *fn) {
+		if (!fn || !fn->spec_body) return false;
+		std::unordered_map<std::string, bool>::const_iterator it = recursive_spec_cache.find(fn->name);
+		if (it != recursive_spec_cache.end()) return it->second;
+		bool rec = false;
+		std::vector<const Expr *> stk;
+		std::unordered_set<const Expr *> vis;
+		stk.push_back(fn->spec_body.get());
+		while (!stk.empty()) {
+			const Expr *cur = stk.back();
+			stk.pop_back();
+			if (!cur || !vis.insert(cur).second) continue;
+			if (cur->kind == EX_SPEC_CALL && cur->field_or_callee == fn->name) {
+				rec = true;
+				break;
+			}
+			for (size_t i = 0; i < cur->args.size(); i++) {
+				if (cur->args[i]) stk.push_back(cur->args[i].get());
+			}
+		}
+		recursive_spec_cache[fn->name] = rec;
+		return rec;
+	}
+
+	bool ensure_fuel_sort() {
+		if (fuel_sort) return true;
+		fuel_sort = api.mk_uninterpreted_sort(ctx, mk_sym("__Fuel"));
+		if (!fuel_sort || check_z3_err()) return false;
+		fuel_zero = api.mk_const(ctx, mk_sym("__Fuel_Z"), fuel_sort);
+		fuel_succ = api.mk_func_decl(ctx, mk_sym("__Fuel_S"), 1, &fuel_sort, fuel_sort);
+		return fuel_zero != nullptr && fuel_succ != nullptr && !check_z3_err();
+	}
+
+	z3::Ast mk_fuel_n(uint32_t n) {
+		if (!ensure_fuel_sort()) return nullptr;
+		z3::Ast cur = fuel_zero;
+		for (uint32_t i = 0; i < n; i++) {
+			cur = api.mk_app(ctx, fuel_succ, 1, &cur);
+		}
+		return cur;
+	}
+
+	void ensure_trigger_probes() {
+		if (app_ak_cached >= 0) return;
+		z3::Sort bs = api.mk_bool_sort(ctx);
+		z3::Sort bv1 = api.mk_bv_sort(ctx, 1);
+		z3::Sort arrs = api.mk_array_sort(ctx, bv1, bv1);
+		z3::Ast p = api.mk_fresh_const(ctx, "__trig_p", bs);
+		z3::Ast a = api.mk_fresh_const(ctx, "__trig_a", arrs);
+		z3::Ast k = api.mk_fresh_const(ctx, "__trig_k", bv1);
+		z3::Ast sel = api.mk_select(ctx, a, k);
+		if (p) {
+			app_ak_cached = api.get_ast_kind(ctx, p);
+			uninterp_dk_cached = api.get_decl_kind(ctx, api.get_app_decl(ctx, api.to_app(ctx, p)));
+		}
+		if (sel) {
+			select_dk_cached = api.get_decl_kind(ctx, api.get_app_decl(ctx, api.to_app(ctx, sel)));
+		}
+	}
+
+	bool ast_contains_var(z3::Ast root, z3::Ast target) {
+		if (!root || !target) return false;
+		if (root == target) return true;
+		std::vector<z3::Ast> stk;
+		std::unordered_set<z3::Ast> vis;
+		stk.push_back(root);
+		while (!stk.empty()) {
+			z3::Ast cur = stk.back();
+			stk.pop_back();
+			if (!cur || !vis.insert(cur).second) continue;
+			if (cur == target) return true;
+			if (api.get_ast_kind(ctx, cur) != app_ak_cached) continue;
+			z3::App app = api.to_app(ctx, cur);
+			unsigned nargs = api.get_app_num_args(ctx, app);
+			for (unsigned i = 0; i < nargs; i++) {
+				stk.push_back(api.get_app_arg(ctx, app, i));
+			}
+		}
+		return false;
+	}
+
+	bool expr_has_nested_quant(const ExprPtr &ex) {
+		if (!ex) return false;
+		std::vector<const Expr *> stk;
+		std::unordered_set<const Expr *> vis;
+		stk.push_back(ex.get());
+		while (!stk.empty()) {
+			const Expr *cur = stk.back();
+			stk.pop_back();
+			if (!cur || !vis.insert(cur).second) continue;
+			if (cur->kind == EX_FORALL || cur->kind == EX_EXISTS) return true;
+			for (size_t i = 0; i < cur->args.size(); i++) {
+				if (cur->args[i]) stk.push_back(cur->args[i].get());
+			}
+		}
+		return false;
+	}
+
+	void collect_safe_auto_triggers(z3::Ast root, z3::Ast bvar, std::vector<z3::Ast> *out) {
+		if (!root || !bvar || !out) return;
+		ensure_trigger_probes();
+		if (app_ak_cached < 0) return;
+		z3::Sort bool_s = api.mk_bool_sort(ctx);
+		std::vector<std::pair<z3::Ast, bool>> stk;
+		std::unordered_set<z3::Ast> vis;
+		std::unordered_set<z3::Ast> added;
+		stk.push_back(std::make_pair(root, false));
+		while (!stk.empty()) {
+			z3::Ast cur = stk.back().first;
+			bool inside_trig_app = stk.back().second;
+			stk.pop_back();
+			if (!cur) continue;
+			if (api.get_ast_kind(ctx, cur) != app_ak_cached) continue;
+			z3::App app = api.to_app(ctx, cur);
+			z3::FuncDecl d = api.get_app_decl(ctx, app);
+			int dk = api.get_decl_kind(ctx, d);
+			unsigned nargs = api.get_app_num_args(ctx, app);
+			bool is_trig_op = (nargs > 0 && (dk == select_dk_cached || dk == uninterp_dk_cached));
+			if (is_trig_op) {
+				bool has_direct_bvar = false;
+				bool has_complex_bvar = false;
+				bool all_args_atomic = true;
+				for (unsigned i = 0; i < nargs; i++) {
+					z3::Ast arg = api.get_app_arg(ctx, app, i);
+					if (arg == bvar) {
+						has_direct_bvar = true;
+					} else {
+						if (ast_contains_var(arg, bvar)) {
+							has_complex_bvar = true;
+						}
+						if (!arg || api.get_ast_kind(ctx, arg) != app_ak_cached ||
+						    api.get_app_num_args(ctx, api.to_app(ctx, arg)) != 0) {
+							all_args_atomic = false;
+						}
+					}
+				}
+				if (inside_trig_app && (has_direct_bvar || has_complex_bvar)) {
+					out->clear();
+					return;
+				}
+				if (has_complex_bvar) {
+					out->clear();
+					return;
+				}
+				if (has_direct_bvar && all_args_atomic && api.get_sort(ctx, cur) != bool_s &&
+				    added.insert(cur).second && out->size() < 2) {
+					out->push_back(cur);
+				}
+			}
+			if (!vis.insert(cur).second) continue;
+			bool child_inside = inside_trig_app || is_trig_op;
+			for (unsigned i = 0; i < nargs; i++) {
+				stk.push_back(std::make_pair(api.get_app_arg(ctx, app, i), child_inside));
+			}
+		}
+	}
 
 	void mark_whole_type_rec(const Type &t_in, std::unordered_set<std::string> *vis_unions) {
 		const Type &t = unwrap_ref(t_in);
@@ -606,14 +803,18 @@ struct SmtEncoder {
 			break;
 		case EX_SPEC_CALL: {
 			const Func *fn = prog.find_func(e->field_or_callee);
-			bool can_inline = fn && fn->spec_body && e->args.size() == fn->params.size() &&
+			bool is_opaque_hidden = fn && fn->is_opaque && vc_revealed_funcs.count(fn->name) == 0;
+			bool is_rec = fn && is_recursive_spec(fn);
+			bool can_inline = fn && fn->spec_body && !is_opaque_hidden && !is_rec &&
+				e->args.size() == fn->params.size() &&
 				analyzing_specs.count(fn->name) == 0 && analyzing_specs.size() < 16;
 			if (!can_inline) {
 				mark_opaque_identity(e->type);
 				for (size_t i = 0; i < e->args.size(); i++) {
 					mark_opaque_identity(e->args[i]->type);
 				}
-			} else if (analyzed_specs.insert(fn->name).second) {
+			}
+			if (fn && fn->spec_body && !is_opaque_hidden && analyzed_specs.insert(fn->name).second) {
 				analyzing_specs.insert(fn->name);
 				analyze_expr_rec(fn->spec_body, 0, vis);
 				analyzing_specs.erase(fn->name);
@@ -2420,14 +2621,6 @@ struct SmtEncoder {
 		const std::string &callee = e->field_or_callee;
 		const Func *fn = prog.find_func(callee);
 
-		bool active = false;
-		for (size_t i = 0; i < inline_stack.size(); i++) {
-			if (inline_stack[i] == callee) {
-				active = true;
-				break;
-			}
-		}
-
 		std::vector<z3::Ast> arg_asts;
 		std::vector<z3::Sort> arg_sorts;
 		for (size_t i = 0; i < e->args.size(); i++) {
@@ -2437,7 +2630,36 @@ struct SmtEncoder {
 			arg_sorts.push_back(api.get_sort(ctx, av));
 		}
 
-		if (fn && fn->spec_body && !active && inline_stack.size() < 16 && arg_asts.size() == fn->params.size()) {
+		if (encoding_fuel_body && callee == encoding_fuel_fn && encoding_fuel_decl && encoding_fuel_k) {
+			std::vector<z3::Ast> fargs;
+			fargs.reserve(arg_asts.size() + 1);
+			fargs.push_back(encoding_fuel_k);
+			for (size_t i = 0; i < arg_asts.size(); i++) {
+				z3::Ast av = arg_asts[i];
+				if (fn && i < fn->params.size()) {
+					z3::Sort ps = encode_sort(fn->params[i].type);
+					if (ps && api.get_sort(ctx, av) != ps) {
+						av = encode_cast(av, e->args[i]->type, fn->params[i].type);
+					}
+				}
+				fargs.push_back(av);
+			}
+			return api.mk_app(ctx, encoding_fuel_decl, (unsigned)fargs.size(), fargs.data());
+		}
+
+		bool is_opaque_hidden = fn && fn->is_opaque && vc_revealed_funcs.count(callee) == 0;
+		bool is_rec = fn && is_recursive_spec(fn);
+
+		bool active = false;
+		for (size_t i = 0; i < inline_stack.size(); i++) {
+			if (inline_stack[i] == callee) {
+				active = true;
+				break;
+			}
+		}
+
+		if (fn && fn->spec_body && !is_opaque_hidden && !is_rec && !active &&
+		    inline_stack.size() < 16 && arg_asts.size() == fn->params.size()) {
 			std::unordered_map<std::string, z3::Ast> frame;
 			for (size_t i = 0; i < fn->params.size(); i++) {
 				z3::Ast av = arg_asts[i];
@@ -2463,10 +2685,25 @@ struct SmtEncoder {
 			return body_ast;
 		}
 
+		std::vector<z3::Sort> canon_arg_sorts = arg_sorts;
+		std::vector<z3::Ast> canon_arg_asts = arg_asts;
+		if (fn && fn->params.size() == arg_asts.size()) {
+			for (size_t i = 0; i < fn->params.size(); i++) {
+				z3::Sort ps = encode_sort(fn->params[i].type);
+				if (ps) {
+					canon_arg_sorts[i] = ps;
+					if (api.get_sort(ctx, canon_arg_asts[i]) != ps) {
+						canon_arg_asts[i] = encode_cast(canon_arg_asts[i], e->args[i]->type, fn->params[i].type);
+						if (!canon_arg_asts[i]) return nullptr;
+					}
+				}
+			}
+		}
+
 		std::string uf_key = callee + "(";
-		for (size_t i = 0; i < e->args.size(); i++) {
+		for (size_t i = 0; i < canon_arg_sorts.size(); i++) {
 			if (i > 0) uf_key += ",";
-			uf_key += make_type_key(e->args[i]->type);
+			uf_key += (fn && i < fn->params.size()) ? make_type_key(fn->params[i].type) : make_type_key(e->args[i]->type);
 		}
 		uf_key += ")";
 		z3::FuncDecl decl = nullptr;
@@ -2479,16 +2716,113 @@ struct SmtEncoder {
 			decl = api.mk_func_decl(
 				ctx,
 				mk_sym(callee),
-				(unsigned)arg_sorts.size(),
-				arg_sorts.empty() ? nullptr : arg_sorts.data(),
+				(unsigned)canon_arg_sorts.size(),
+				canon_arg_sorts.empty() ? nullptr : canon_arg_sorts.data(),
 				ret_s
 			);
 			if (!decl || check_z3_err()) return nullptr;
 			uf_cache[uf_key] = decl;
 		}
 
-		if (fn && fn->spec_body && quant_depth == 0 && uf_axioms_emitted.count(uf_key) == 0 &&
-		    !fn->params.empty() && fn->params.size() == arg_sorts.size()) {
+		if (fn && fn->spec_body && !is_opaque_hidden && is_rec && !fn->decreases.empty() && fn->fuel > 0 &&
+		    !fn->params.empty() && fn->params.size() == canon_arg_sorts.size() && ensure_fuel_sort()) {
+			z3::FuncDecl fdecl = nullptr;
+			std::unordered_map<std::string, z3::FuncDecl>::iterator fit = fuel_uf_cache.find(uf_key);
+			if (fit != fuel_uf_cache.end()) {
+				fdecl = fit->second;
+			} else {
+				std::vector<z3::Sort> fsorts;
+				fsorts.reserve(canon_arg_sorts.size() + 1);
+				fsorts.push_back(fuel_sort);
+				for (size_t i = 0; i < canon_arg_sorts.size(); i++) fsorts.push_back(canon_arg_sorts[i]);
+				z3::Sort ret_s = encode_sort(e->type);
+				if (!ret_s) return nullptr;
+				fdecl = api.mk_func_decl(ctx, mk_sym(callee + "$fuel"), (unsigned)fsorts.size(), fsorts.data(), ret_s);
+				if (!fdecl || check_z3_err()) return nullptr;
+				fuel_uf_cache[uf_key] = fdecl;
+			}
+
+			if (fuel_axioms_emitted.count(uf_key) == 0) {
+				fuel_axioms_emitted.insert(uf_key);
+				z3::Ast kv = api.mk_fresh_const(ctx, "k", fuel_sort);
+				std::vector<z3::App> bound_apps;
+				std::vector<z3::Ast> param_asts;
+				std::unordered_map<std::string, z3::Ast> frame;
+				bound_apps.push_back(api.to_app(ctx, kv));
+				for (size_t i = 0; i < fn->params.size(); i++) {
+					z3::Ast bv = api.mk_fresh_const(ctx, fn->params[i].name.c_str(), canon_arg_sorts[i]);
+					param_asts.push_back(bv);
+					bound_apps.push_back(api.to_app(ctx, bv));
+					frame[fn->params[i].name] = bv;
+				}
+				z3::Ast sk = api.mk_app(ctx, fuel_succ, 1, &kv);
+				std::vector<z3::Ast> lhs_b_args;
+				lhs_b_args.reserve(param_asts.size() + 1);
+				lhs_b_args.push_back(sk);
+				for (size_t i = 0; i < param_asts.size(); i++) lhs_b_args.push_back(param_asts[i]);
+				z3::Ast lhs_b = api.mk_app(ctx, fdecl, (unsigned)lhs_b_args.size(), lhs_b_args.data());
+
+				bool prev_efb = encoding_fuel_body;
+				std::string prev_efn = encoding_fuel_fn;
+				z3::Ast prev_efk = encoding_fuel_k;
+				z3::FuncDecl prev_efd = encoding_fuel_decl;
+				encoding_fuel_body = true;
+				encoding_fuel_fn = callee;
+				encoding_fuel_k = kv;
+				encoding_fuel_decl = fdecl;
+				scopes.push_back(std::move(frame));
+				quant_depth++;
+				z3::Ast body_ast = encode_expr(fn->spec_body);
+				quant_depth--;
+				scopes.pop_back();
+				encoding_fuel_body = prev_efb;
+				encoding_fuel_fn = prev_efn;
+				encoding_fuel_k = prev_efk;
+				encoding_fuel_decl = prev_efd;
+
+				if (body_ast && !has_error && !g_smt_err_slot.has_error) {
+					z3::Sort ret_s = encode_sort(e->type);
+					if (ret_s && api.get_sort(ctx, body_ast) != ret_s && fn->spec_body->type.kind != TY_UNIT) {
+						body_ast = encode_cast(body_ast, fn->spec_body->type, e->type);
+					}
+					z3::Ast eq_b = api.mk_eq(ctx, lhs_b, body_ast);
+					z3::Ast pat_b = api.mk_pattern ? api.mk_pattern(ctx, 1, &lhs_b) : nullptr;
+					z3::Ast qb = api.mk_forall_const(ctx, 0, (unsigned)bound_apps.size(), bound_apps.data(), pat_b ? 1 : 0, pat_b ? &pat_b : nullptr, eq_b);
+					add_global_axiom(qb);
+
+					std::vector<z3::Ast> lhs_c_args;
+					lhs_c_args.reserve(param_asts.size() + 1);
+					lhs_c_args.push_back(kv);
+					for (size_t i = 0; i < param_asts.size(); i++) lhs_c_args.push_back(param_asts[i]);
+					z3::Ast lhs_c = api.mk_app(ctx, fdecl, (unsigned)lhs_c_args.size(), lhs_c_args.data());
+					z3::Ast rhs_c = api.mk_app(ctx, decl, (unsigned)param_asts.size(), param_asts.data());
+					z3::Ast eq_c = api.mk_eq(ctx, lhs_c, rhs_c);
+					z3::Ast pat_c = api.mk_pattern ? api.mk_pattern(ctx, 1, &lhs_c) : nullptr;
+					z3::Ast qc = api.mk_forall_const(ctx, 0, (unsigned)bound_apps.size(), bound_apps.data(), pat_c ? 1 : 0, pat_c ? &pat_c : nullptr, eq_c);
+					add_global_axiom(qc);
+				} else if (!g_smt_err_slot.has_error) {
+					has_error = false;
+					error_msg.clear();
+				}
+			}
+
+			z3::Ast call_uf = api.mk_app(ctx, decl, (unsigned)canon_arg_asts.size(), canon_arg_asts.data());
+			if (quant_depth == 0 && fn->fuel > 0) {
+				z3::Ast fn_fuel = mk_fuel_n(fn->fuel);
+				if (fn_fuel) {
+					std::vector<z3::Ast> gargs;
+					gargs.reserve(canon_arg_asts.size() + 1);
+					gargs.push_back(fn_fuel);
+					for (size_t i = 0; i < canon_arg_asts.size(); i++) gargs.push_back(canon_arg_asts[i]);
+					z3::Ast call_fuel = api.mk_app(ctx, fdecl, (unsigned)gargs.size(), gargs.data());
+					add_assert(api.mk_eq(ctx, call_uf, call_fuel));
+				}
+			}
+			return call_uf;
+		}
+
+		if (fn && fn->spec_body && !is_opaque_hidden && !is_rec && quant_depth == 0 && uf_axioms_emitted.count(uf_key) == 0 &&
+		    !fn->params.empty() && fn->params.size() == canon_arg_sorts.size()) {
 			uf_axioms_emitted.insert(uf_key);
 			std::vector<z3::App> bound_apps;
 			std::vector<z3::Ast> bound_asts;
@@ -2496,7 +2830,7 @@ struct SmtEncoder {
 			bool ok = true;
 			for (size_t i = 0; i < fn->params.size(); i++) {
 				z3::Sort ps = encode_sort(fn->params[i].type);
-				if (!ps || ps != arg_sorts[i]) {
+				if (!ps || ps != canon_arg_sorts[i]) {
 					ok = false;
 					break;
 				}
@@ -2516,7 +2850,8 @@ struct SmtEncoder {
 				if (body_ast && !has_error && !g_smt_err_slot.has_error) {
 					z3::Ast lhs = api.mk_app(ctx, decl, (unsigned)bound_asts.size(), bound_asts.data());
 					z3::Ast eq = api.mk_eq(ctx, lhs, body_ast);
-					z3::Ast q = api.mk_forall_const(ctx, 0, (unsigned)bound_apps.size(), bound_apps.data(), 0, nullptr, eq);
+					z3::Ast pat = api.mk_pattern ? api.mk_pattern(ctx, 1, &lhs) : nullptr;
+					z3::Ast q = api.mk_forall_const(ctx, 0, (unsigned)bound_apps.size(), bound_apps.data(), pat ? 1 : 0, pat ? &pat : nullptr, eq);
 					add_global_axiom(q);
 				} else if (!g_smt_err_slot.has_error) {
 					has_error = false;
@@ -2525,7 +2860,7 @@ struct SmtEncoder {
 			}
 		}
 
-		return api.mk_app(ctx, decl, (unsigned)arg_asts.size(), arg_asts.empty() ? nullptr : arg_asts.data());
+		return api.mk_app(ctx, decl, (unsigned)canon_arg_asts.size(), canon_arg_asts.empty() ? nullptr : canon_arg_asts.data());
 	}
 
 	z3::Ast encode_quantifier(const ExprPtr &e, bool is_forall) {
@@ -2608,16 +2943,39 @@ struct SmtEncoder {
 			scopes.push_back(std::move(frame));
 			quant_depth++;
 			z3::Ast body_ast = encode_expr(body_e);
+			std::vector<z3::Ast> patterns;
+			if (body_ast && api.mk_pattern) {
+				if (!e->triggers.empty()) {
+					for (size_t ti = 0; ti < e->triggers.size(); ti++) {
+						std::vector<z3::Ast> terms;
+						for (size_t tj = 0; tj < e->triggers[ti].size(); tj++) {
+							z3::Ast ta = encode_expr(e->triggers[ti][tj]);
+							if (ta) terms.push_back(ta);
+						}
+						if (!terms.empty()) {
+							z3::Pattern pat = api.mk_pattern(ctx, (unsigned)terms.size(), terms.data());
+							if (pat) patterns.push_back((z3::Ast)pat);
+						}
+					}
+				} else if (quant_depth == 1 && (e->binder.size() < 2 || e->binder[0] != '_' || e->binder[1] != '_') && !expr_has_nested_quant(body_e)) {
+					std::vector<z3::Ast> auto_terms;
+					collect_safe_auto_triggers(body_ast, bvar, &auto_terms);
+					for (size_t ti = 0; ti < auto_terms.size(); ti++) {
+						z3::Pattern pat = api.mk_pattern(ctx, 1, &auto_terms[ti]);
+						if (pat) patterns.push_back((z3::Ast)pat);
+					}
+				}
+			}
 			quant_depth--;
 			scopes.pop_back();
 			if (!body_ast) return nullptr;
 
 			if (is_forall) {
 				z3::Ast full = api.mk_implies(ctx, in_range, body_ast);
-				return api.mk_forall_const(ctx, 0, 1, &bapp, 0, nullptr, full);
+				return api.mk_forall_const(ctx, 0, 1, &bapp, (unsigned)patterns.size(), patterns.empty() ? nullptr : patterns.data(), full);
 			}
 			z3::Ast both[2] = {in_range, body_ast};
-			return api.mk_exists_const(ctx, 0, 1, &bapp, 0, nullptr, api.mk_and(ctx, 2, both));
+			return api.mk_exists_const(ctx, 0, 1, &bapp, (unsigned)patterns.size(), patterns.empty() ? nullptr : patterns.data(), api.mk_and(ctx, 2, both));
 		}
 
 		if (e->args.empty()) {
@@ -2634,14 +2992,37 @@ struct SmtEncoder {
 		scopes.push_back(std::move(frame));
 		quant_depth++;
 		z3::Ast body_ast = encode_expr(e->args[0]);
+		std::vector<z3::Ast> patterns;
+		if (body_ast && api.mk_pattern) {
+			if (!e->triggers.empty()) {
+				for (size_t ti = 0; ti < e->triggers.size(); ti++) {
+					std::vector<z3::Ast> terms;
+					for (size_t tj = 0; tj < e->triggers[ti].size(); tj++) {
+						z3::Ast ta = encode_expr(e->triggers[ti][tj]);
+						if (ta) terms.push_back(ta);
+					}
+					if (!terms.empty()) {
+						z3::Pattern pat = api.mk_pattern(ctx, (unsigned)terms.size(), terms.data());
+						if (pat) patterns.push_back((z3::Ast)pat);
+					}
+				}
+			} else if (quant_depth == 1 && (e->binder.size() < 2 || e->binder[0] != '_' || e->binder[1] != '_') && !expr_has_nested_quant(e->args[0])) {
+				std::vector<z3::Ast> auto_terms;
+				collect_safe_auto_triggers(body_ast, bvar, &auto_terms);
+				for (size_t ti = 0; ti < auto_terms.size(); ti++) {
+					z3::Pattern pat = api.mk_pattern(ctx, 1, &auto_terms[ti]);
+					if (pat) patterns.push_back((z3::Ast)pat);
+				}
+			}
+		}
 		quant_depth--;
 		scopes.pop_back();
 		if (!body_ast) return nullptr;
 
 		if (is_forall) {
-			return api.mk_forall_const(ctx, 0, 1, &bapp, 0, nullptr, body_ast);
+			return api.mk_forall_const(ctx, 0, 1, &bapp, (unsigned)patterns.size(), patterns.empty() ? nullptr : patterns.data(), body_ast);
 		}
-		return api.mk_exists_const(ctx, 0, 1, &bapp, 0, nullptr, body_ast);
+		return api.mk_exists_const(ctx, 0, 1, &bapp, (unsigned)patterns.size(), patterns.empty() ? nullptr : patterns.data(), body_ast);
 	}
 
 	bool encode_negated_goal(const ExprPtr &g, std::vector<z3::Ast> *out_asserts) {
@@ -3373,9 +3754,10 @@ struct SmtEncoder {
 			if (t.kind == TY_STRUCT) {
 				TupleInfo info;
 				if (!get_or_build_tuple(t, &info)) return "?";
-				if (info.is_empty_unit) return t.name + "{}";
+				std::string sdisp = short_type_display_name(t.name);
+				if (info.is_empty_unit) return sdisp + "{}";
 				if (tup_it->second.size() == info.field_types.size()) {
-					std::string out = t.name + "{";
+					std::string out = sdisp + "{";
 					size_t printed = 0;
 					for (size_t i = 0; i < info.field_types.size(); i++) {
 						if (info.has_opaque_rest && i + 1 == info.field_types.size()) continue;
@@ -3484,9 +3866,10 @@ struct SmtEncoder {
 		case TY_STRUCT: {
 			TupleInfo info;
 			if (!get_or_build_tuple(t, &info)) return "?";
-			if (info.is_empty_unit) return t.name + "{}";
-			if (info.is_recursive) return t.name + "{...}";
-			std::string out = t.name + "{";
+			std::string sdisp = short_type_display_name(t.name);
+			if (info.is_empty_unit) return sdisp + "{}";
+			if (info.is_recursive) return sdisp + "{...}";
+			std::string out = sdisp + "{";
 			size_t printed = 0;
 			for (size_t i = 0; i < info.projs.size(); i++) {
 				if (info.has_opaque_rest && i + 1 == info.projs.size()) continue;
@@ -3590,31 +3973,79 @@ struct SmtEncoder {
 	}
 
 	void extract_counterexample(z3::Model model, const VC &vc, std::vector<CounterexampleBinding> *out) {
+		auto base_user_name = [](const std::string &n) -> std::string {
+			size_t h = n.find('#');
+			return h == std::string::npos ? n : n.substr(0, h);
+		};
+		auto is_internal_name = [](const std::string &n) -> bool {
+			if (n.empty()) return true;
+			if (n[0] == '_') return true;
+			if (n.find("$is_nil") != std::string::npos) return true;
+			return false;
+		};
+		auto format_var_with_ptr_nil = [&](const std::string &name, z3::Ast ast, const Type &ty) -> std::string {
+			if (ty.kind == TY_REF) {
+				std::string nil_key = base_user_name(name) + "$is_nil";
+				std::unordered_map<std::string, z3::Ast>::const_iterator nit = var_asts.find(nil_key);
+				if (nit != var_asts.end()) {
+					z3::Ast nv = nullptr;
+					if (api.model_eval(ctx, model, nit->second, true, &nv) && nv && api.get_bool_value(ctx, nv) == z3::L_TRUE) {
+						return "nil";
+					}
+				}
+				return "&" + format_model_val(model, ast, unwrap_ref(ty), 0);
+			}
+			return format_model_val(model, ast, ty, 0);
+		};
+
+		std::vector<CounterexampleBinding> all_raw;
+		std::vector<CounterexampleBinding> clean;
+		std::unordered_map<std::string, size_t> clean_last_idx;
 		std::unordered_set<std::string> seen;
-		for (size_t i = 0; i < vc.env.size(); i++) {
-			const std::string &name = vc.env[i].first;
-			if (seen.count(name) > 0) continue;
+
+		auto consider = [&](const std::string &name, const Type &ty) {
+			if (seen.count(name) > 0) return;
 			std::unordered_map<std::string, z3::Ast>::const_iterator it = var_asts.find(name);
-			if (it == var_asts.end()) continue;
+			if (it == var_asts.end()) return;
 			seen.insert(name);
-			CounterexampleBinding b;
-			b.name = name;
-			b.type = vc.env[i].second;
-			b.formatted_value = format_model_val(model, it->second, b.type, 0);
-			out->push_back(std::move(b));
+			std::string fval = format_var_with_ptr_nil(name, it->second, ty);
+			CounterexampleBinding raw_b;
+			raw_b.name = name;
+			raw_b.type = ty;
+			raw_b.formatted_value = fval;
+			all_raw.push_back(raw_b);
+
+			if (is_internal_name(name)) return;
+			std::string base = base_user_name(name);
+			if (is_internal_name(base)) return;
+			bool is_ssa = (name.find('#') != std::string::npos);
+			std::string disp = is_ssa ? (base + "'") : base;
+			std::unordered_map<std::string, size_t>::iterator cit = clean_last_idx.find(disp);
+			if (cit != clean_last_idx.end()) {
+				clean[cit->second].formatted_value = fval;
+			} else {
+				CounterexampleBinding cb;
+				cb.name = disp;
+				cb.type = ty;
+				cb.formatted_value = fval;
+				clean_last_idx[disp] = clean.size();
+				clean.push_back(std::move(cb));
+			}
+		};
+
+		for (size_t i = 0; i < vc.env.size(); i++) {
+			consider(vc.env[i].first, vc.env[i].second);
 		}
 		for (size_t i = 0; i < vc.obligation.tracked_vars.size(); i++) {
 			const std::string &name = vc.obligation.tracked_vars[i];
-			if (seen.count(name) > 0) continue;
-			std::unordered_map<std::string, z3::Ast>::const_iterator it = var_asts.find(name);
 			std::unordered_map<std::string, Type>::const_iterator tit = var_types.find(name);
-			if (it == var_asts.end() || tit == var_types.end()) continue;
-			seen.insert(name);
-			CounterexampleBinding b;
-			b.name = name;
-			b.type = tit->second;
-			b.formatted_value = format_model_val(model, it->second, b.type, 0);
-			out->push_back(std::move(b));
+			if (tit != var_types.end()) consider(name, tit->second);
+		}
+
+		if (!clean.empty()) {
+			*out = std::move(clean);
+		} else {
+			*out = std::move(all_raw);
 		}
 	}
 };
@@ -3888,6 +4319,9 @@ static void smt_check_vc_chunk(
 		}
 		return;
 	}
+	for (size_t i = 0; i < vcs[chunk_start].revealed_funcs.size(); i++) {
+		enc.vc_revealed_funcs.insert(vcs[chunk_start].revealed_funcs[i]);
+	}
 
 	{
 		enc.use_field_pruning = true;
@@ -4159,11 +4593,47 @@ static void smt_check_vc_chunk(
 		}
 	};
 
-	auto make_qf_solver = [&](bool need_array, bool need_non_bv, bool need_general_sort, bool need_uf) -> z3::Solver {
+	struct TacticRef {
+		const z3::Api *api;
+		z3::Context    ctx;
+		z3::Tactic     t;
+		TacticRef(const z3::Api *a, z3::Context c, z3::Tactic tac) : api(a), ctx(c), t(tac) {
+			if (t && api->tactic_inc_ref) api->tactic_inc_ref(ctx, t);
+		}
+		~TacticRef() {
+			if (t && api->tactic_dec_ref) api->tactic_dec_ref(ctx, t);
+		}
+	};
+
+	z3::Tactic qfbv_tactic_raw = nullptr;
+	if (z3api.mk_tactic && z3api.tactic_inc_ref && z3api.tactic_dec_ref &&
+	    z3api.tactic_and_then && z3api.mk_solver_from_tactic) {
+		TacticRef t_simp(&z3api, enc.ctx, z3api.mk_tactic(enc.ctx, "simplify"));
+		TacticRef t_prop(&z3api, enc.ctx, z3api.mk_tactic(enc.ctx, "propagate-values"));
+		TacticRef t_eqs (&z3api, enc.ctx, z3api.mk_tactic(enc.ctx, "solve-eqs"));
+		TacticRef t_bb  (&z3api, enc.ctx, z3api.mk_tactic(enc.ctx, "bit-blast"));
+		TacticRef t_sat (&z3api, enc.ctx, z3api.mk_tactic(enc.ctx, "sat"));
+		if (t_simp.t && t_prop.t && t_eqs.t && t_bb.t && t_sat.t) {
+			TacticRef t1(&z3api, enc.ctx, z3api.tactic_and_then(enc.ctx, t_simp.t, t_prop.t));
+			TacticRef t2(&z3api, enc.ctx, t1.t ? z3api.tactic_and_then(enc.ctx, t1.t, t_eqs.t) : nullptr);
+			TacticRef t3(&z3api, enc.ctx, t2.t ? z3api.tactic_and_then(enc.ctx, t2.t, t_bb.t) : nullptr);
+			if (t3.t) {
+				qfbv_tactic_raw = z3api.tactic_and_then(enc.ctx, t3.t, t_sat.t);
+			}
+		}
+	}
+	TacticRef qfbv_tactic(&z3api, enc.ctx, qfbv_tactic_raw);
+
+	auto make_qf_solver = [&](bool need_array, bool need_non_bv, bool need_general_sort, bool need_uf, bool prefer_bitblast = false) -> z3::Solver {
 		z3::Solver sv = nullptr;
-		if (!need_general_sort && !need_non_bv && !need_uf && z3api.mk_solver_for_logic) {
-			const char *lname = need_array ? "QF_ABV" : "QF_BV";
-			sv = z3api.mk_solver_for_logic(enc.ctx, enc.mk_sym(lname));
+		if (!need_general_sort && !need_non_bv && !need_uf) {
+			if (!need_array && prefer_bitblast && qfbv_tactic.t && z3api.mk_solver_from_tactic) {
+				sv = z3api.mk_solver_from_tactic(enc.ctx, qfbv_tactic.t);
+			}
+			if (!sv && z3api.mk_solver_for_logic) {
+				const char *lname = need_array ? "QF_ABV" : "QF_BV";
+				sv = z3api.mk_solver_for_logic(enc.ctx, enc.mk_sym(lname));
+			}
 		}
 		if (!sv) {
 			sv = z3api.mk_solver(enc.ctx);
@@ -4250,6 +4720,7 @@ static void smt_check_vc_chunk(
 				}
 			}
 		}
+		bool goal_is_univ_bv = (vc.goal && vc.goal->kind == EX_FORALL && !goal_has_nl && !any_assume_nl && vc.assumptions.size() <= 32);
 		if ((vc.assumptions.size() > 48 || any_assume_nl) && opts.dump_smt_dir.empty()) {
 			std::unordered_set<std::string> rel_vars;
 			{
@@ -4396,7 +4867,7 @@ static void smt_check_vc_chunk(
 						bool q_nbv = s1_nbv || global_qf_has_non_bv;
 						bool q_int = s1_int || global_qf_has_int;
 						bool q_uf = s1_uf || global_qf_has_uf;
-						FreshSolver qfg(&z3api, enc.ctx, make_qf_solver(q_arr, q_nbv, q_int, q_uf));
+						FreshSolver qfg(&z3api, enc.ctx, make_qf_solver(q_arr, q_nbv, q_int, q_uf, goal_is_univ_bv));
 						if (qfg.s) {
 							for (size_t i = 0; i < chunk_global_qf_axioms.size(); i++) z3api.solver_assert(enc.ctx, qfg.s, chunk_global_qf_axioms[i]);
 							for (size_t i = 0; i < s1_qf.size(); i++) z3api.solver_assert(enc.ctx, qfg.s, s1_qf[i]);
@@ -4597,7 +5068,10 @@ static void smt_check_vc_chunk(
 		bool can_try_bv_proj = goal_is_pure_bv && (eff_qf_has_array || eff_qf_has_non_bv || eff_qf_has_int || eff_qf_has_uf || has_quant_assumes) && z3api.mk_solver_for_logic != nullptr;
 		auto try_bv_projection = [&](uint32_t max_rl) -> bool {
 			if (!can_try_bv_proj) return false;
-			FreshSolver bvg(&z3api, enc.ctx, z3api.mk_solver_for_logic(enc.ctx, enc.mk_sym("QF_BV")));
+			z3::Solver bv_sv = (goal_is_univ_bv && qfbv_tactic.t && z3api.mk_solver_from_tactic)
+				? z3api.mk_solver_from_tactic(enc.ctx, qfbv_tactic.t)
+				: z3api.mk_solver_for_logic(enc.ctx, enc.mk_sym("QF_BV"));
+			FreshSolver bvg(&z3api, enc.ctx, bv_sv);
 			if (!bvg.s) return false;
 			for (size_t i = 0; i < base_bv_asserts.size(); i++) z3api.solver_assert(enc.ctx, bvg.s, base_bv_asserts[i]);
 			for (size_t i = 0; i < chunk_global_bv_axioms.size(); i++) z3api.solver_assert(enc.ctx, bvg.s, chunk_global_bv_axioms[i]);
@@ -4630,7 +5104,7 @@ static void smt_check_vc_chunk(
 		}
 
 		if (!goal_has_quant) {
-			FreshSolver qfg(&z3api, enc.ctx, make_qf_solver(eff_qf_has_array, eff_qf_has_non_bv, eff_qf_has_int, eff_qf_has_uf));
+			FreshSolver qfg(&z3api, enc.ctx, make_qf_solver(eff_qf_has_array, eff_qf_has_non_bv, eff_qf_has_int, eff_qf_has_uf, goal_is_univ_bv));
 			if (!qfg.s) {
 				res.status = CHECK_ERROR;
 				res.message = "Z3_mk_solver returned null";
@@ -4833,10 +5307,15 @@ void smt_check_func_vcs(
 	}
 
 	const size_t CHUNK_SIZE = 16;
-	for (size_t start = 0; start < vcs.size(); start += CHUNK_SIZE) {
-		size_t end = start + CHUNK_SIZE;
-		if (end > vcs.size()) end = vcs.size();
+	size_t start = 0;
+	while (start < vcs.size()) {
+		size_t end = start + 1;
+		while (end < vcs.size() && (end - start) < CHUNK_SIZE &&
+		       vcs[end].revealed_funcs == vcs[start].revealed_funcs) {
+			end++;
+		}
 		smt_check_vc_chunk(z3api, prog, vcs, start, end, opts, dump_base_index, out);
+		start = end;
 	}
 }
 
