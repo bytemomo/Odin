@@ -57,7 +57,9 @@ void diag_add(DiagReport *report, const CheckResult &res) {
 	if (!report) {
 		return;
 	}
-	report->results.push_back(res);
+	if (report->keep_proved_results || res.status != CHECK_PROVED) {
+		report->results.push_back(res);
+	}
 	report->total_ms += res.elapsed_ms;
 	if (res.from_cache) {
 		report->cached_count++;
@@ -68,6 +70,15 @@ void diag_add(DiagReport *report, const CheckResult &res) {
 	case CHECK_UNKNOWN: report->unknown_count++; break;
 	case CHECK_ERROR:   report->error_count++; break;
 	}
+}
+
+void diag_add_proved_summary(DiagReport *report, uint32_t proved, uint32_t cached, uint64_t elapsed_ms) {
+	if (!report) {
+		return;
+	}
+	report->proved_count += proved;
+	report->cached_count += cached;
+	report->total_ms += elapsed_ms;
 }
 
 void diag_print_text(const DiagReport &report) {

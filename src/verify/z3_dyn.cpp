@@ -78,6 +78,7 @@ static bool bind_all_symbols(Api *api, void *handle, const std::string &lib_path
 	} while (0)
 
 	LOAD_Z3(get_version, "Z3_get_version");
+	LOAD_Z3(global_param_set, "Z3_global_param_set");
 	LOAD_Z3(get_error_msg, "Z3_get_error_msg");
 	LOAD_Z3(get_error_code, "Z3_get_error_code");
 	LOAD_Z3(set_error_handler, "Z3_set_error_handler");
@@ -192,6 +193,7 @@ static bool bind_all_symbols(Api *api, void *handle, const std::string &lib_path
 	LOAD_Z3(solver_dec_ref, "Z3_solver_dec_ref");
 	LOAD_Z3(solver_push, "Z3_solver_push");
 	LOAD_Z3(solver_pop, "Z3_solver_pop");
+	LOAD_Z3(solver_reset, "Z3_solver_reset");
 	LOAD_Z3(solver_assert, "Z3_solver_assert");
 	LOAD_Z3(solver_check, "Z3_solver_check");
 	LOAD_Z3(solver_get_model, "Z3_solver_get_model");

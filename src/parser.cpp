@@ -3104,9 +3104,6 @@ gb_internal Ast *parse_operand(AstFile *f, bool lhs) {
 	Ast *operand = nullptr; // Operand
 	switch (f->curr_token.kind) {
 	case Token_Ident:
-		if (verify_is_template_keyword(f, f->curr_token)) {
-			return verify_try_parse_template_lit(f, f->curr_token);
-		}
 		return parse_ident(f);
 
 	case Token_Uninit:
@@ -3311,12 +3308,18 @@ gb_internal Ast *parse_operand(AstFile *f, bool lhs) {
 		skip_possible_newline_for_literal(f);
 
 
+		VerifyClauseList *verify_clauses = nullptr;
+
 		if (f->curr_token.kind == Token_where) {
-			where_token = expect_token(f, Token_where);
-			isize prev_level = f->expr_level;
-			f->expr_level = -1;
-			where_clauses = parse_rhs_expr_list(f);
-			f->expr_level = prev_level;
+			if (verify_file_enabled(f)) {
+				verify_try_parse_where_clauses(f, &where_token, &where_clauses, &verify_clauses, true);
+			} else {
+				where_token = expect_token(f, Token_where);
+				isize prev_level = f->expr_level;
+				f->expr_level = -1;
+				where_clauses = parse_rhs_expr_list(f);
+				f->expr_level = prev_level;
+			}
 		}
 
 		parse_proc_tags(f, &tags);
@@ -3326,6 +3329,13 @@ gb_internal Ast *parse_operand(AstFile *f, bool lhs) {
 		}
 		GB_ASSERT(type->kind == Ast_ProcType);
 		type->ProcType.tags = tags;
+
+		if (verify_file_enabled(f)) {
+			verify_skip_newline_for_where(f);
+			if (f->curr_token.kind == Token_where) {
+				verify_try_parse_where_clauses(f, &where_token, &where_clauses, &verify_clauses, true);
+			}
+		}
 
 		if (f->allow_type && f->expr_level < 0) {
 			if (tags != 0) {
@@ -3337,16 +3347,7 @@ gb_internal Ast *parse_operand(AstFile *f, bool lhs) {
 			return type;
 		}
 
-		skip_possible_newline_for_literal(f, where_token.kind == Token_where);
-
-		VerifyClauseList *verify_clauses = nullptr;
-		if (verify_file_enabled(f)) {
-			verify_skip_newline_for_clause_block(f, false);
-			if (verify_is_clause_block_start(f)) {
-				verify_clauses = verify_try_parse_clause_block(f, false);
-				skip_possible_newline_for_literal(f, true);
-			}
-		}
+		skip_possible_newline_for_literal(f, where_token.kind == Token_where || verify_clauses != nullptr);
 
 		if (allow_token(f, Token_Uninit)) {
 			if (where_token.kind != Token_Invalid) {
@@ -3714,9 +3715,10 @@ gb_internal Ast *parse_operand(AstFile *f, bool lhs) {
 		                               align, min_field_align, max_field_align,
 		                               where_token, where_clauses);
 		if (verify_file_enabled(f)) {
-			verify_skip_newline_for_clause_block(f, true);
-			if (f->curr_token.kind == Token_OpenBracket) {
-				VerifyClauseList *vcl = verify_try_parse_clause_block(f, true);
+			verify_skip_newline_for_where(f);
+			if (f->curr_token.kind == Token_where) {
+				VerifyClauseList *vcl = nullptr;
+				verify_try_parse_where_clauses(f, nullptr, nullptr, &vcl, false);
 				if (vcl != nullptr) {
 					verify_set_ast_clauses(st_node, vcl);
 				}
@@ -4082,9 +4084,6 @@ gb_internal Ast *parse_atom_expr(AstFile *f, Ast *operand, bool lhs) {
 		}
 
 		case Token_OpenBracket: {
-			if (verify_is_clause_block_start(f)) {
-				return operand;
-			}
 			if (verify_is_type_refinement_start(f)) {
 				VerifyClauseList *vcl = verify_try_parse_type_refinement(f);
 				if (vcl != nullptr) {
@@ -5837,9 +5836,9 @@ range_skip:;
 
 	VerifyClauseList *verify_clauses = nullptr;
 	if (verify_file_enabled(f)) {
-		verify_skip_newline_for_clause_block(f, false);
-		if (verify_is_clause_block_start(f)) {
-			verify_clauses = verify_try_parse_clause_block(f, false);
+		verify_skip_newline_for_where(f);
+		if (f->curr_token.kind == Token_where) {
+			verify_try_parse_where_clauses(f, nullptr, nullptr, &verify_clauses, false);
 			skip_possible_newline_for_literal(f, true);
 		}
 	}
@@ -6399,15 +6398,8 @@ gb_internal Ast *parse_stmt(AstFile *f) {
 			Ast *stmt = ast_expr_stmt(f, parse_call_expr(f, t));
 			expect_semicolon(f);
 			return stmt;
-		} else if (tag == "assume" && verify_file_enabled(f)) {
-			Ast *expr = verify_try_parse_hash_directive(f, hash_token, name);
-			Ast *stmt = ast_expr_stmt(f, expr);
-			expect_semicolon(f);
-			return stmt;
-		} else if (tag == "ghost" && verify_file_enabled(f)) {
-			Ast *gs = parse_stmt(f);
-			verify_set_ast_ghost(gs);
-			return gs;
+		} else if (Ast *vs = verify_try_parse_stmt_directive(f, hash_token, name)) {
+			return vs;
 		} else if (name.string == "force_inline" ||
 		           name.string == "force_no_inline" ||
 		           name.string == "must_tail") {

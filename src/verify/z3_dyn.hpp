@@ -39,6 +39,7 @@ struct Api {
 	std::string load_error;
 
 	void (*get_version)(unsigned *major, unsigned *minor, unsigned *build, unsigned *rev);
+	void (*global_param_set)(const char *param_id, const char *param_value);
 	const char *(*get_error_msg)(Context c, int err);
 	int (*get_error_code)(Context c);
 	void (*set_error_handler)(Context c, ErrorHandler h);
@@ -154,6 +155,7 @@ struct Api {
 	void (*solver_dec_ref)(Context c, Solver s);
 	void (*solver_push)(Context c, Solver s);
 	void (*solver_pop)(Context c, Solver s, unsigned n);
+	void (*solver_reset)(Context c, Solver s);
 	void (*solver_assert)(Context c, Solver s, Ast a);
 	int (*solver_check)(Context c, Solver s);
 	Model (*solver_get_model)(Context c, Solver s);
@@ -184,7 +186,7 @@ struct Api {
 	int (*get_decl_kind)(Context c, FuncDecl d);
 
 	Api() : handle(nullptr), loaded(false),
-		get_version(nullptr), get_error_msg(nullptr), get_error_code(nullptr), set_error_handler(nullptr),
+		get_version(nullptr), global_param_set(nullptr), get_error_msg(nullptr), get_error_code(nullptr), set_error_handler(nullptr),
 		mk_config(nullptr), del_config(nullptr), set_param_value(nullptr), mk_context(nullptr),
 		mk_context_rc(nullptr), del_context(nullptr), inc_ref(nullptr), dec_ref(nullptr),
 		mk_int_symbol(nullptr), mk_string_symbol(nullptr),
@@ -214,7 +216,7 @@ struct Api {
 		mk_select(nullptr), mk_store(nullptr), mk_const_array(nullptr),
 		mk_forall_const(nullptr), mk_exists_const(nullptr),
 		mk_solver(nullptr), mk_solver_for_logic(nullptr), solver_inc_ref(nullptr),
-		solver_dec_ref(nullptr), solver_push(nullptr), solver_pop(nullptr),
+		solver_dec_ref(nullptr), solver_push(nullptr), solver_pop(nullptr), solver_reset(nullptr),
 		solver_assert(nullptr), solver_check(nullptr), solver_get_model(nullptr),
 		solver_get_reason_unknown(nullptr), solver_to_string(nullptr), solver_set_params(nullptr),
 		mk_params(nullptr), params_inc_ref(nullptr), params_dec_ref(nullptr),

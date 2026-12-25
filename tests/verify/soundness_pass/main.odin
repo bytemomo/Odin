@@ -8,16 +8,16 @@ Val :: union {
 	bool,
 }
 
-make_int_val :: proc(x: i64) -> (u: Val) [
-	#post u == Val(x),
-] {
+make_int_val :: proc(x: i64) -> (u: Val) where
+	#post u == Val(x)
+{
 	u = x
 	return u
 }
 
-read_val_switch :: proc(u: Val) -> (r: i64) [
-	#post #forall x: i64: u == Val(x) => r == x,
-] {
+read_val_switch :: proc(u: Val) -> (r: i64) where
+	#post #forall x: i64: u == Val(x) => r == x
+{
 	switch v in u {
 	case i64:
 		return v
@@ -27,18 +27,18 @@ read_val_switch :: proc(u: Val) -> (r: i64) [
 	return 0
 }
 
-checked_unwrap :: proc(u: Val) -> (r: i64) [
-	#post #forall x: i64: u == Val(x) => r == x,
-] {
+checked_unwrap :: proc(u: Val) -> (r: i64) where
+	#post #forall x: i64: u == Val(x) => r == x
+{
 	if v, ok := u.(i64); ok {
 		return v
 	}
 	return 0
 }
 
-check_floored_mod :: proc() -> (r: i64) [
-	#post r == 3,
-] {
+check_floored_mod :: proc() -> (r: i64) where
+	#post r == 3
+{
 	a: i64 = -1
 	b: i64 = 4
 	c: i64 = 1
@@ -47,14 +47,14 @@ check_floored_mod :: proc() -> (r: i64) [
 	return a %% b
 }
 
-find_with_break :: proc(s: []u64, target: u64) -> (idx: int) [
-	#post 0 <= idx && idx <= len(s),
-] {
+find_with_break :: proc(s: []u64, target: u64) -> (idx: int) where
+	#post 0 <= idx && idx <= len(s)
+{
 	i := 0
-	for i < len(s) [
+	for i < len(s) where
 		#inv       0 <= i && i <= len(s),
-		#decreases len(s) - i,
-	] {
+		#decreases len(s) - i
+{
 		if s[i] == target {
 			break
 		}
@@ -73,45 +73,45 @@ Adj_Ranges :: []Range [
 	#forall i in 0 ..< len(it) - 1: it[i].end < it[i + 1].begin,
 ]
 
-check_adj_ranges :: proc(r: Adj_Ranges) -> (ok: bool) [
+check_adj_ranges :: proc(r: Adj_Ranges) -> (ok: bool) where
 	#pre  len(r) >= 2,
-	#post ok == true,
-] {
+	#post ok == true
+{
 	return r[0].end < r[1].begin
 }
 
-push_one :: proc(s: ^[dynamic]u64, v: u64) [
+push_one :: proc(s: ^[dynamic]u64, v: u64) where
 	#mut   s,
-	#grows s,
-] {
+	#grows s
+{
 	_, _ = append(s, v)
 }
 
-push_two :: proc(s: ^[dynamic]u64, a, b: u64) -> (n: int, ok: bool) [
+push_two :: proc(s: ^[dynamic]u64, a, b: u64) -> (n: int, ok: bool) where
 	#mut   s,
 	#grows s,
 	#post  ok => (n == 2 && len(s) == #old(len(s)) + 2 && s[len(s) - 2] == a && s[len(s) - 1] == b),
-	#post  !ok => (n == 0 && len(s) == #old(len(s))),
-] {
+	#post  !ok => (n == 0 && len(s) == #old(len(s)))
+{
 	cnt, err := append(s, a, b)
 	return cnt, err == nil
 }
 
-write_pair :: proc(a, b: ^u64) [
+write_pair :: proc(a, b: ^u64) where
 	#mut  a,
 	#mut  b,
-	#post a^ == 1 && b^ == 2,
-] {
+	#post a^ == 1 && b^ == 2
+{
 	b^ = 2
 	a^ = 1
 }
 
-index_alias_disjoint_ok :: proc(arr: []u64, i, j: int) [
+index_alias_disjoint_ok :: proc(arr: []u64, i, j: int) where
 	#mut arr,
 	#pre 0 <= i && i < len(arr),
 	#pre 0 <= j && j < len(arr),
-	#pre i != j,
-] {
+	#pre i != j
+{
 	write_pair(&arr[i], &arr[j])
 }
 
@@ -120,9 +120,9 @@ Pair_U64 :: struct {
 	second: u64,
 }
 
-field_alias_disjoint_ok :: proc(p: ^Pair_U64) [
-	#mut p,
-] {
+field_alias_disjoint_ok :: proc(p: ^Pair_U64) where
+	#mut p
+{
 	write_pair(&p.first, &p.second)
 }
 
@@ -131,9 +131,9 @@ Outer_Pair :: struct {
 	right: Pair_U64,
 }
 
-nested_field_alias_disjoint_ok :: proc(o: ^Outer_Pair) [
-	#mut o,
-] {
+nested_field_alias_disjoint_ok :: proc(o: ^Outer_Pair) where
+	#mut o
+{
 	write_pair(&o.left.first, &o.right.first)
 }
 
@@ -141,29 +141,29 @@ Arr_Box :: struct {
 	arr: []u64,
 }
 
-nested_index_alias_disjoint_ok :: proc(b: ^Arr_Box, i, j: int) [
+nested_index_alias_disjoint_ok :: proc(b: ^Arr_Box, i, j: int) where
 	#mut b,
 	#pre 0 <= i && i < len(b.arr),
 	#pre 0 <= j && j < len(b.arr),
-	#pre i != j,
-] {
+	#pre i != j
+{
 	write_pair(&b.arr[i], &b.arr[j])
 }
 
-matrix_index_alias_disjoint_ok :: proc(m: ^[4][4]u64, i, j, k, l: int) [
+matrix_index_alias_disjoint_ok :: proc(m: ^[4][4]u64, i, j, k, l: int) where
 	#mut m,
 	#pre 0 <= i && i < 4 && 0 <= j && j < 4,
 	#pre 0 <= k && k < 4 && 0 <= l && l < 4,
-	#pre i != j || k != l,
-] {
+	#pre i != j || k != l
+{
 	write_pair(&m[i][k], &m[j][l])
 }
 
-local_ptr_alias_disjoint_ok :: proc(arr: []u64, i: int) [
+local_ptr_alias_disjoint_ok :: proc(arr: []u64, i: int) where
 	#mut arr,
 	#pre len(arr) >= 2,
-	#pre 0 <= i && i < len(arr) - 1,
-] {
+	#pre 0 <= i && i < len(arr) - 1
+{
 	k := i
 	p := &arr[k]
 	k += 1
@@ -171,38 +171,34 @@ local_ptr_alias_disjoint_ok :: proc(arr: []u64, i: int) [
 	write_pair(p, q)
 }
 
-mc_partial_slice_sort :: model() [
-	#depth  32,
-	#states 1000,
-] {
+ghost_partial_slice_sort :: #ghost proc() {
 	arr: [dynamic]u64
-	_, _ = append(&arr, u64(10), u64(3), u64(1))
-	slice.sort(arr[1:3])
-	#assert arr[0] == 10
-	#assert arr[1] == 1
-	#assert arr[2] == 3
+	_, err := append(&arr, u64(10), u64(3), u64(1))
+	if err == nil {
+		slice.sort(arr[1:3])
+		#assert arr[0] == 10
+		#assert arr[1] <= arr[2]
+	}
 }
 
-inc_safe :: proc(p: ^u64) [
+inc_safe :: proc(p: ^u64) where
 	#mut  p,
 	#pre  p^ < max(u64),
-	#post p^ == #old(p^) + 1,
-] {
+	#post p^ == #old(p^) + 1
+{
 	p^ += 1
 }
 
-double_bounded :: proc(x: u64) -> (r: u64) [
+double_bounded :: proc(x: u64) -> (r: u64) where
 	#pre  x <= 100,
-	#post r == x + x,
-] {
+	#post r == x + x
+{
 	return x + x
 }
 
-mc_mut_rename_and_pre :: model(start: u64) [
-	#depth  16,
-	#states 2000,
-	#pre    start < 3,
-] {
+ghost_mut_rename_and_pre :: #ghost proc(start: u64) where
+	#pre start < 3
+{
 	counter := start
 	inc_safe(&counter)
 	#assert counter == start + 1
@@ -213,11 +209,9 @@ mc_mut_rename_and_pre :: model(start: u64) [
 	}
 }
 
-bmc_proc_contract :: model(x: u64) [
-	#bmc,
-	#unwind 4,
-	#pre    x <= 10,
-] {
+ghost_proc_contract :: #ghost proc(x: u64) where
+	#pre x <= 10
+{
 	y := double_bounded(x)
 	#assert y == x + x
 }

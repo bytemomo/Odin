@@ -59,8 +59,9 @@ struct TupleInfo {
 	std::vector<Type> field_types;
 	bool is_empty_unit;
 	bool is_recursive;
+	bool has_opaque_rest;
 
-	TupleInfo() : sort(nullptr), ctor(nullptr), is_empty_unit(false), is_recursive(false) {}
+	TupleInfo() : sort(nullptr), ctor(nullptr), is_empty_unit(false), is_recursive(false), has_opaque_rest(false) {}
 };
 
 static uint64_t bv_mask64(uint32_t w) {
@@ -393,6 +394,7 @@ struct SmtEncoder {
 	const Program &prog;
 	z3::Context ctx;
 	z3::Solver solver;
+	z3::Solver qf_solver;
 	z3::Params params;
 
 	std::string error_msg;
@@ -405,10 +407,15 @@ struct SmtEncoder {
 	std::unordered_set<std::string> encoding_sorts;
 	std::unordered_map<std::string, z3::Ast> var_asts;
 	std::unordered_map<std::string, Type> var_types;
+	std::unordered_map<std::string, std::vector<z3::Ast>> var_wf_asserts;
 	std::unordered_map<std::string, z3::FuncDecl> uf_cache;
 	std::unordered_set<std::string> uf_axioms_emitted;
 	std::unordered_map<z3::Ast, std::vector<z3::Ast>> tuple_fields;
+	std::unordered_map<const Expr *, z3::Ast> base_expr_cache;
+	std::unordered_map<const Expr *, z3::Ast> expr_cache;
 	std::vector<z3::Ast> pending_asserts;
+	std::vector<z3::Ast> global_axioms;
+	bool                 in_vc_encode;
 	std::vector<std::unordered_map<std::string, z3::Ast>> scopes;
 	std::vector<std::string> inline_stack;
 	uint32_t quant_depth;
@@ -418,14 +425,16 @@ struct SmtEncoder {
 	bool use_field_pruning;
 	std::unordered_set<std::string> referenced_vars;
 	std::unordered_set<std::string> whole_structs;
+	std::unordered_set<std::string> opaque_rest_structs;
 	std::unordered_set<std::string> slice_elems_read;
 	std::unordered_map<std::string, std::unordered_set<std::string>> used_struct_fields;
 	std::unordered_set<std::string> analyzed_specs;
+	std::unordered_set<std::string> analyzing_specs;
 
 	SmtEncoder(const z3::Api &z3api, const Program &p)
-		: api(z3api), prog(p), ctx(nullptr), solver(nullptr), params(nullptr),
-		  has_error(false), quant_depth(0), bv_sort_kind(-1), in_old(false), has_shifted_quant(false),
-		  use_field_pruning(false) {}
+		: api(z3api), prog(p), ctx(nullptr), solver(nullptr), qf_solver(nullptr), params(nullptr),
+		  has_error(false), in_vc_encode(false), quant_depth(0), bv_sort_kind(-1),
+		  in_old(false), has_shifted_quant(false), use_field_pruning(false) {}
 
 	void mark_whole_type_rec(const Type &t_in, std::unordered_set<std::string> *vis_unions) {
 		const Type &t = unwrap_ref(t_in);
@@ -470,6 +479,50 @@ struct SmtEncoder {
 	void mark_whole_type(const Type &t_in) {
 		std::unordered_set<std::string> vis_unions;
 		mark_whole_type_rec(t_in, &vis_unions);
+	}
+
+	void mark_opaque_identity_rec(const Type &t_in, std::unordered_set<std::string> *vis_unions) {
+		const Type &t = unwrap_ref(t_in);
+		switch (t.kind) {
+		case TY_STRUCT: {
+			if (!opaque_rest_structs.insert(t.name).second) return;
+			const StructDef *def = prog.find_struct(t.name);
+			if (def) {
+				for (size_t i = 0; i < def->fields.size(); i++) {
+					mark_opaque_identity_rec(def->fields[i].type, vis_unions);
+				}
+			}
+			break;
+		}
+		case TY_UNION: {
+			if (!vis_unions->insert(t.name).second) return;
+			const UnionDef *def = prog.find_union(t.name);
+			if (def) {
+				for (size_t i = 0; i < def->variants.size(); i++) {
+					mark_opaque_identity_rec(def->variants[i], vis_unions);
+				}
+			}
+			break;
+		}
+		case TY_SLICE:
+		case TY_DYN_ARRAY:
+		case TY_FIXED_ARRAY:
+			if (t.elem) {
+				mark_opaque_identity_rec(*t.elem, vis_unions);
+			}
+			break;
+		case TY_MAP:
+			if (t.key) mark_opaque_identity_rec(*t.key, vis_unions);
+			if (t.elem) mark_opaque_identity_rec(*t.elem, vis_unions);
+			break;
+		default:
+			break;
+		}
+	}
+
+	void mark_opaque_identity(const Type &t_in) {
+		std::unordered_set<std::string> vis_unions;
+		mark_opaque_identity_rec(t_in, &vis_unions);
 	}
 
 	void analyze_expr_rec(const ExprPtr &e, int pol, std::unordered_map<const Expr *, int> *vis) {
@@ -552,13 +605,18 @@ struct SmtEncoder {
 			}
 			break;
 		case EX_SPEC_CALL: {
-			mark_whole_type(e->type);
-			for (size_t i = 0; i < e->args.size(); i++) {
-				mark_whole_type(e->args[i]->type);
-			}
 			const Func *fn = prog.find_func(e->field_or_callee);
-			if (fn && fn->spec_body && analyzed_specs.insert(fn->name).second) {
+			bool can_inline = fn && fn->spec_body && e->args.size() == fn->params.size() &&
+				analyzing_specs.count(fn->name) == 0 && analyzing_specs.size() < 16;
+			if (!can_inline) {
+				mark_opaque_identity(e->type);
+				for (size_t i = 0; i < e->args.size(); i++) {
+					mark_opaque_identity(e->args[i]->type);
+				}
+			} else if (analyzed_specs.insert(fn->name).second) {
+				analyzing_specs.insert(fn->name);
 				analyze_expr_rec(fn->spec_body, 0, vis);
+				analyzing_specs.erase(fn->name);
 			}
 			break;
 		}
@@ -599,9 +657,21 @@ struct SmtEncoder {
 		analyze_expr_rec(vc.goal, -1, &vis);
 	}
 
+	void analyze_func_vcs(const std::vector<VC> &vcs) {
+		use_field_pruning = true;
+		std::unordered_map<const Expr *, int> vis;
+		for (size_t k = 0; k < vcs.size(); k++) {
+			for (size_t i = 0; i < vcs[k].assumptions.size(); i++) {
+				analyze_expr_rec(vcs[k].assumptions[i], 1, &vis);
+			}
+			analyze_expr_rec(vcs[k].goal, -1, &vis);
+		}
+	}
+
 	~SmtEncoder() {
 		if (ctx) {
 			if (params) api.params_dec_ref(ctx, params);
+			if (qf_solver) api.solver_dec_ref(ctx, qf_solver);
 			if (solver) api.solver_dec_ref(ctx, solver);
 			api.del_context(ctx);
 		}
@@ -610,6 +680,12 @@ struct SmtEncoder {
 	void add_assert(z3::Ast a) {
 		if (a) {
 			pending_asserts.push_back(a);
+		}
+	}
+
+	void add_global_axiom(z3::Ast a) {
+		if (a) {
+			global_axioms.push_back(a);
 		}
 	}
 
@@ -770,7 +846,7 @@ struct SmtEncoder {
 					z3::FuncDecl proj = get_or_build_rec_proj(info.key, i);
 					if (proj) {
 						z3::Ast papp = api.mk_app(ctx, proj, 1, &ast);
-						add_assert(api.mk_eq(ctx, papp, fields[i]));
+						add_global_axiom(api.mk_eq(ctx, papp, fields[i]));
 					}
 				}
 			}
@@ -998,8 +1074,10 @@ struct SmtEncoder {
 				std::unordered_map<std::string, std::unordered_set<std::string>>::const_iterator uit = used_struct_fields.find(t.name);
 				if (uit != used_struct_fields.end()) used_set = &uit->second;
 			}
+			bool any_pruned = false;
 			for (size_t i = 0; i < def->fields.size(); i++) {
 				if (prune && (used_set == nullptr || used_set->count(def->fields[i].name) == 0)) {
+					any_pruned = true;
 					continue;
 				}
 				z3::Sort fs = encode_sort(def->fields[i].type);
@@ -1012,6 +1090,13 @@ struct SmtEncoder {
 				field_sorts.push_back(fs);
 				info.field_names.push_back(def->fields[i].name);
 				info.field_types.push_back(def->fields[i].type);
+			}
+			if (prune && any_pruned && opaque_rest_structs.count(t.name) > 0) {
+				info.has_opaque_rest = true;
+				field_syms.push_back(mk_sym(t.name + "::__opaque_rest"));
+				field_sorts.push_back(api.mk_bv_sort(ctx, 64));
+				info.field_names.push_back("__opaque_rest");
+				info.field_types.push_back(Type::make_bv(64, false));
 			}
 			if (info.field_names.empty()) {
 				info.is_empty_unit = true;
@@ -1244,7 +1329,7 @@ struct SmtEncoder {
 				rec_defaults[info.key] = def;
 				if (quant_depth == 0 && !info.field_names.empty()) {
 					z3::Ast tag_e = get_tuple_field(def, info, 0);
-					if (tag_e) add_assert(api.mk_eq(ctx, tag_e, mk_bv_u64(0, 32)));
+					if (tag_e) add_global_axiom(api.mk_eq(ctx, tag_e, mk_bv_u64(0, 32)));
 				}
 				return def;
 			}
@@ -1401,7 +1486,7 @@ struct SmtEncoder {
 		}
 	}
 
-	bool declare_env_var(const std::string &name, const Type &t) {
+	bool declare_env_var(const std::string &name, const Type &t, bool emit_wf_to_pending = true) {
 		if (var_asts.count(name) > 0) {
 			return true;
 		}
@@ -1409,7 +1494,16 @@ struct SmtEncoder {
 		if (!v || check_z3_err()) return false;
 		var_asts[name] = v;
 		var_types[name] = t;
+		size_t prev_p = pending_asserts.size();
 		assert_type_wellformedness(v, t, 0);
+		std::vector<z3::Ast> wf;
+		for (size_t i = prev_p; i < pending_asserts.size(); i++) {
+			wf.push_back(pending_asserts[i]);
+		}
+		if (!emit_wf_to_pending) {
+			pending_asserts.resize(prev_p);
+		}
+		var_wf_asserts[name] = std::move(wf);
 		return !check_z3_err();
 	}
 
@@ -2148,6 +2242,16 @@ struct SmtEncoder {
 					res = pow2_k == 0 ? a : api.mk_bvlshr(ctx, a, mk_bv_u64(pow2_k, mw));
 				} else {
 					res = api.mk_bvudiv(ctx, a, b);
+					if (mw >= 64 && e->args[1]->kind != EX_BV_LIT) {
+						z3::Ast z = mk_bv_u64(0, mw);
+						z3::Ast one = mk_bv_u64(1, mw);
+						z3::Ast b_nz = api.mk_not(ctx, api.mk_eq(ctx, b, z));
+						z3::Ast c_zero[2] = {api.mk_eq(ctx, a, z), b_nz};
+						z3::Ast c_self[2] = {api.mk_eq(ctx, a, b), b_nz};
+						res = api.mk_ite(ctx, api.mk_eq(ctx, b, one), a, res);
+						res = api.mk_ite(ctx, api.mk_and(ctx, 2, c_self), one, res);
+						res = api.mk_ite(ctx, api.mk_and(ctx, 2, c_zero), z, res);
+					}
 				}
 				break;
 			case BOP_SDIV:
@@ -2163,6 +2267,16 @@ struct SmtEncoder {
 					}
 				} else {
 					res = api.mk_bvsdiv(ctx, a, b);
+					if (mw >= 64 && e->args[1]->kind != EX_BV_LIT) {
+						z3::Ast z = mk_bv_u64(0, mw);
+						z3::Ast one = mk_bv_u64(1, mw);
+						z3::Ast b_nz = api.mk_not(ctx, api.mk_eq(ctx, b, z));
+						z3::Ast c_zero[2] = {api.mk_eq(ctx, a, z), b_nz};
+						z3::Ast c_self[2] = {api.mk_eq(ctx, a, b), b_nz};
+						res = api.mk_ite(ctx, api.mk_eq(ctx, b, one), a, res);
+						res = api.mk_ite(ctx, api.mk_and(ctx, 2, c_self), one, res);
+						res = api.mk_ite(ctx, api.mk_and(ctx, 2, c_zero), z, res);
+					}
 				}
 				break;
 			case BOP_UREM:
@@ -2170,9 +2284,39 @@ struct SmtEncoder {
 					res = pow2_k == 0 ? mk_bv_u64(0, mw) : api.mk_bvand(ctx, a, mk_bv_u64((uint64_t(1) << pow2_k) - 1, mw));
 				} else {
 					res = api.mk_bvurem(ctx, a, b);
+					if (mw >= 64 && e->args[1]->kind != EX_BV_LIT) {
+						z3::Ast z = mk_bv_u64(0, mw);
+						z3::Ast one = mk_bv_u64(1, mw);
+						z3::Ast b_nz = api.mk_not(ctx, api.mk_eq(ctx, b, z));
+						z3::Ast triv[3] = {api.mk_eq(ctx, a, z), api.mk_eq(ctx, a, b), api.mk_eq(ctx, b, one)};
+						z3::Ast conds[2] = {api.mk_or(ctx, 3, triv), b_nz};
+						res = api.mk_ite(ctx, api.mk_and(ctx, 2, conds), z, res);
+					}
 				}
 				break;
-			case BOP_SREM:        res = api.mk_bvsrem(ctx, a, b); break;
+			case BOP_SREM:
+				if (rhs_is_pow2 && pow2_k < 64 && pow2_k + 1 < mw) {
+					if (pow2_k == 0) {
+						res = mk_bv_u64(0, mw);
+					} else {
+						z3::Ast mask = mk_bv_u64((uint64_t(1) << pow2_k) - 1, mw);
+						z3::Ast zero = mk_bv_u64(0, mw);
+						z3::Ast pos_r = api.mk_bvand(ctx, a, mask);
+						z3::Ast neg_r = api.mk_bvneg(ctx, api.mk_bvand(ctx, api.mk_bvneg(ctx, a), mask));
+						res = api.mk_ite(ctx, api.mk_bvslt(ctx, a, zero), neg_r, pos_r);
+					}
+				} else {
+					res = api.mk_bvsrem(ctx, a, b);
+					if (mw >= 64 && e->args[1]->kind != EX_BV_LIT) {
+						z3::Ast z = mk_bv_u64(0, mw);
+						z3::Ast one = mk_bv_u64(1, mw);
+						z3::Ast b_nz = api.mk_not(ctx, api.mk_eq(ctx, b, z));
+						z3::Ast triv[3] = {api.mk_eq(ctx, a, z), api.mk_eq(ctx, a, b), api.mk_eq(ctx, b, one)};
+						z3::Ast conds[2] = {api.mk_or(ctx, 3, triv), b_nz};
+						res = api.mk_ite(ctx, api.mk_and(ctx, 2, conds), z, res);
+					}
+				}
+				break;
 			case BOP_BIT_AND:     res = api.mk_bvand(ctx, a, b); break;
 			case BOP_BIT_OR:      res = api.mk_bvor(ctx, a, b); break;
 			case BOP_BIT_XOR:     res = api.mk_bvxor(ctx, a, b); break;
@@ -2373,7 +2517,7 @@ struct SmtEncoder {
 					z3::Ast lhs = api.mk_app(ctx, decl, (unsigned)bound_asts.size(), bound_asts.data());
 					z3::Ast eq = api.mk_eq(ctx, lhs, body_ast);
 					z3::Ast q = api.mk_forall_const(ctx, 0, (unsigned)bound_apps.size(), bound_apps.data(), 0, nullptr, eq);
-					add_assert(q);
+					add_global_axiom(q);
 				} else if (!g_smt_err_slot.has_error) {
 					has_error = false;
 					error_msg.clear();
@@ -2500,7 +2644,122 @@ struct SmtEncoder {
 		return api.mk_exists_const(ctx, 0, 1, &bapp, 0, nullptr, body_ast);
 	}
 
+	bool encode_negated_goal(const ExprPtr &g, std::vector<z3::Ast> *out_asserts) {
+		if (!g) {
+			fail("null goal expression in SMT encoding");
+			return false;
+		}
+		if (g->kind == EX_BINARY && g->bop == BOP_IMPLIES && g->args.size() == 2) {
+			z3::Ast ant = encode_expr(g->args[0]);
+			if (!ant || check_z3_err()) return false;
+			out_asserts->push_back(ant);
+			return encode_negated_goal(g->args[1], out_asserts);
+		}
+		if (g->kind == EX_FORALL) {
+			if (g->is_range_quant && g->args.size() >= 3) {
+				int64_t lo_val = 0, hi_val = 0;
+				bool small_const = extract_const_int64(g->args[0], &lo_val) && extract_const_int64(g->args[1], &hi_val) &&
+					(!g->range_inclusive || hi_val < INT64_MAX);
+				if (small_const) {
+					int64_t end_excl = g->range_inclusive ? (hi_val + 1) : hi_val;
+					if (end_excl <= lo_val || (uint64_t)(end_excl - lo_val) <= 64) {
+						z3::Ast ga = encode_expr(g);
+						if (!ga || check_z3_err()) return false;
+						out_asserts->push_back(api.mk_not(ctx, ga));
+						return true;
+					}
+				}
+				z3::Ast lo_ast = encode_expr(g->args[0]);
+				z3::Ast hi_ast = encode_expr(g->args[1]);
+				if (!lo_ast || !hi_ast || check_z3_err()) return false;
+				Type bt = g->binder_type.kind == TY_UNIT ? g->args[0]->type : g->binder_type;
+				z3::Sort bs = encode_sort(bt);
+				if (!bs || check_z3_err()) return false;
+				z3::Ast sk = api.mk_fresh_const(ctx, g->binder.c_str(), bs);
+				if (!sk || check_z3_err()) return false;
+				z3::Ast ge_lo = nullptr;
+				z3::Ast cmp_hi = nullptr;
+				if (bt.kind == TY_MATH_INT) {
+					if (is_bv_like_kind(g->args[0]->type.kind)) lo_ast = api.mk_bv2int(ctx, lo_ast, bv_like_signed(prog, g->args[0]->type));
+					if (is_bv_like_kind(g->args[1]->type.kind)) hi_ast = api.mk_bv2int(ctx, hi_ast, bv_like_signed(prog, g->args[1]->type));
+					ge_lo = api.mk_ge(ctx, sk, lo_ast);
+					cmp_hi = g->range_inclusive ? api.mk_le(ctx, sk, hi_ast) : api.mk_lt(ctx, sk, hi_ast);
+				} else {
+					uint32_t bw = api.get_bv_sort_size(ctx, bs);
+					lo_ast = coerce_bv_width(lo_ast, api.get_bv_sort_size(ctx, api.get_sort(ctx, lo_ast)), bw, bv_like_signed(prog, g->args[0]->type));
+					hi_ast = coerce_bv_width(hi_ast, api.get_bv_sort_size(ctx, api.get_sort(ctx, hi_ast)), bw, bv_like_signed(prog, g->args[1]->type));
+					if (!lo_ast || !hi_ast) return false;
+					bool is_s = bv_like_signed(prog, bt);
+					ge_lo = is_s ? api.mk_bvsge(ctx, sk, lo_ast) : api.mk_bvuge(ctx, sk, lo_ast);
+					cmp_hi = g->range_inclusive
+						? (is_s ? api.mk_bvsle(ctx, sk, hi_ast) : api.mk_bvule(ctx, sk, hi_ast))
+						: (is_s ? api.mk_bvslt(ctx, sk, hi_ast) : api.mk_bvult(ctx, sk, hi_ast));
+				}
+				out_asserts->push_back(ge_lo);
+				out_asserts->push_back(cmp_hi);
+				std::unordered_map<std::string, z3::Ast> frame;
+				frame[g->binder] = sk;
+				scopes.push_back(std::move(frame));
+				bool ok = encode_negated_goal(g->args[2], out_asserts);
+				scopes.pop_back();
+				return ok;
+			}
+			if (!g->is_range_quant && !g->args.empty()) {
+				z3::Sort bs = encode_sort(g->binder_type);
+				if (!bs || check_z3_err()) return false;
+				z3::Ast sk = api.mk_fresh_const(ctx, g->binder.c_str(), bs);
+				if (!sk || check_z3_err()) return false;
+				size_t prev_p = pending_asserts.size();
+				assert_type_wellformedness(sk, g->binder_type, 0);
+				for (size_t i = prev_p; i < pending_asserts.size(); i++) {
+					out_asserts->push_back(pending_asserts[i]);
+				}
+				pending_asserts.resize(prev_p);
+				std::unordered_map<std::string, z3::Ast> frame;
+				frame[g->binder] = sk;
+				scopes.push_back(std::move(frame));
+				bool ok = encode_negated_goal(g->args[0], out_asserts);
+				scopes.pop_back();
+				return ok;
+			}
+		}
+		z3::Ast ga = encode_expr(g);
+		if (!ga || check_z3_err()) return false;
+		out_asserts->push_back(api.mk_not(ctx, ga));
+		return true;
+	}
+
 	z3::Ast encode_expr(const ExprPtr &e) {
+		if (has_error) return nullptr;
+		if (!e) {
+			fail("null expression in SMT encoding");
+			return nullptr;
+		}
+		bool can_cache = scopes.empty() && !in_old && quant_depth == 0 && e->kind != EX_ANY;
+		if (can_cache) {
+			std::unordered_map<const Expr *, z3::Ast>::const_iterator bit = base_expr_cache.find(e.get());
+			if (bit != base_expr_cache.end()) {
+				return bit->second;
+			}
+			if (in_vc_encode) {
+				std::unordered_map<const Expr *, z3::Ast>::const_iterator cit = expr_cache.find(e.get());
+				if (cit != expr_cache.end()) {
+					return cit->second;
+				}
+			}
+		}
+		z3::Ast res = encode_expr_uncached(e);
+		if (res && can_cache && !has_error) {
+			if (in_vc_encode) {
+				expr_cache[e.get()] = res;
+			} else {
+				base_expr_cache[e.get()] = res;
+			}
+		}
+		return res;
+	}
+
+	z3::Ast encode_expr_uncached(const ExprPtr &e) {
 		if (has_error) return nullptr;
 		if (!e) {
 			fail("null expression in SMT encoding");
@@ -2614,7 +2873,11 @@ struct SmtEncoder {
 					fv = encode_expr(e->args[i]);
 				}
 				if (!fv && !has_error) {
-					fv = mk_default_val(info.field_types[i]);
+					if (info.has_opaque_rest && i + 1 == info.field_names.size()) {
+						fv = api.mk_fresh_const(ctx, "__opaque_rest_mk", api.mk_bv_sort(ctx, 64));
+					} else {
+						fv = mk_default_val(info.field_types[i]);
+					}
 				}
 				if (!fv) return nullptr;
 				vals.push_back(fv);
@@ -2660,6 +2923,15 @@ struct SmtEncoder {
 			if (hit < 0) {
 				const Type &ut = unwrap_ref(e->args[0]->type);
 				if (use_field_pruning && whole_structs.count(ut.name) == 0) {
+					if (info.has_opaque_rest) {
+						std::vector<z3::Ast> fields;
+						fields.reserve(info.field_names.size());
+						for (size_t i = 0; i + 1 < info.field_names.size(); i++) {
+							fields.push_back(get_tuple_field(base, info, i));
+						}
+						fields.push_back(api.mk_fresh_const(ctx, "__opaque_rest_upd", api.mk_bv_sort(ctx, 64)));
+						return mk_tuple_val(info, fields);
+					}
 					return base;
 				}
 				fail("unknown struct field '" + e->field_or_callee + "' in " + type_to_string(e->args[0]->type));
@@ -3104,9 +3376,12 @@ struct SmtEncoder {
 				if (info.is_empty_unit) return t.name + "{}";
 				if (tup_it->second.size() == info.field_types.size()) {
 					std::string out = t.name + "{";
+					size_t printed = 0;
 					for (size_t i = 0; i < info.field_types.size(); i++) {
-						if (i > 0) out += ", ";
+						if (info.has_opaque_rest && i + 1 == info.field_types.size()) continue;
+						if (printed > 0) out += ", ";
 						out += info.field_names[i] + " = " + format_model_val(model, tup_it->second[i], info.field_types[i], depth + 1);
+						printed++;
 					}
 					out += "}";
 					return out;
@@ -3212,10 +3487,13 @@ struct SmtEncoder {
 			if (info.is_empty_unit) return t.name + "{}";
 			if (info.is_recursive) return t.name + "{...}";
 			std::string out = t.name + "{";
+			size_t printed = 0;
 			for (size_t i = 0; i < info.projs.size(); i++) {
-				if (i > 0) out += ", ";
+				if (info.has_opaque_rest && i + 1 == info.projs.size()) continue;
+				if (printed > 0) out += ", ";
 				z3::Ast fv = api.mk_app(ctx, info.projs[i], 1, &val);
 				out += info.field_names[i] + " = " + format_model_val(model, fv, info.field_types[i], depth + 1);
+				printed++;
 			}
 			out += "}";
 			return out;
@@ -3345,38 +3623,54 @@ struct AstTheoryProfile {
 	bool has_quant;
 	bool has_array;
 	bool has_non_bv;
+	bool has_general_sort;
 	bool has_uf;
 	int bool_sk;
 	int bv_sk;
 	int arr_sk;
+	int int_sk;
+	int uninterp_sk;
 	int app_ak;
 	int uninterp_dk;
 	std::unordered_set<z3::Ast> visited;
 
 	AstTheoryProfile()
-		: has_quant(false), has_array(false), has_non_bv(false), has_uf(false),
-		  bool_sk(-1), bv_sk(-1), arr_sk(-1), app_ak(-1), uninterp_dk(-1) {}
+		: has_quant(false), has_array(false), has_non_bv(false), has_general_sort(false), has_uf(false),
+		  bool_sk(-1), bv_sk(-1), arr_sk(-1), int_sk(-1), uninterp_sk(-1), app_ak(-1), uninterp_dk(-1) {}
 };
 
 static void classify_sort_rec(const z3::Api &api, z3::Context ctx, z3::Sort s, AstTheoryProfile *prof, int depth) {
 	if (!s || depth > 8) {
 		prof->has_non_bv = true;
+		prof->has_general_sort = true;
 		return;
 	}
 	int sk = api.get_sort_kind(ctx, s);
 	if (sk == prof->bool_sk || sk == prof->bv_sk) {
 		return;
 	}
+	if (sk == prof->int_sk || sk == prof->uninterp_sk) {
+		prof->has_general_sort = true;
+		prof->has_non_bv = true;
+		return;
+	}
 	if (sk == prof->arr_sk) {
 		prof->has_array = true;
 		if (!api.get_array_sort_domain || !api.get_array_sort_range) {
 			prof->has_non_bv = true;
+			prof->has_general_sort = true;
 			return;
 		}
 		z3::Sort dom = api.get_array_sort_domain(ctx, s);
 		z3::Sort rng = api.get_array_sort_range(ctx, s);
 		int dom_sk = dom ? api.get_sort_kind(ctx, dom) : -1;
 		int rng_sk = rng ? api.get_sort_kind(ctx, rng) : -1;
+		if (dom_sk != prof->bv_sk) {
+			prof->has_general_sort = true;
+		}
+		if (rng_sk == prof->int_sk || rng_sk == prof->uninterp_sk || rng_sk == prof->arr_sk) {
+			prof->has_general_sort = true;
+		}
 		if (dom_sk != prof->bv_sk || (rng_sk != prof->bv_sk && rng_sk != prof->bool_sk)) {
 			prof->has_non_bv = true;
 		}
@@ -3425,7 +3719,1126 @@ static uint64_t elapsed_ms_since(std::chrono::steady_clock::time_point start) {
 	return (uint64_t)std::chrono::duration_cast<std::chrono::milliseconds>(now - start).count();
 }
 
+static void apply_solver_params(
+	const z3::Api &z3api,
+	z3::Context ctx,
+	z3::Solver solver,
+	const SmtOptions &opts,
+	bool limit_qi,
+	bool set_ematching,
+	bool enable_ematching
+) {
+	z3::Params p = z3api.mk_params(ctx);
+	if (!p) return;
+	z3api.params_inc_ref(ctx, p);
+	if (opts.rlimit > 0) {
+		z3api.params_set_uint(ctx, p, z3api.mk_string_symbol(ctx, "rlimit"), opts.rlimit);
+	}
+	if (opts.timeout_ms > 0) {
+		z3api.params_set_uint(ctx, p, z3api.mk_string_symbol(ctx, "timeout"), opts.timeout_ms);
+	}
+	if (limit_qi) {
+		z3api.params_set_uint(ctx, p, z3api.mk_string_symbol(ctx, "smt.qi.max_instances"), 500);
+	}
+	if (set_ematching && z3api.params_set_bool) {
+		z3api.params_set_bool(ctx, p, z3api.mk_string_symbol(ctx, "smt.ematching"), enable_ematching);
+	}
+	z3api.solver_set_params(ctx, solver, p);
+	z3api.params_dec_ref(ctx, p);
+}
+
+static void scan_vir_theory_type(const Program &prog, const Type &t_in, bool *has_array, bool *has_general, std::unordered_set<std::string> *vis) {
+	const Type &t = unwrap_ref(t_in);
+	switch (t.kind) {
+	case TY_BOOL:
+	case TY_BV:
+	case TY_ENUM:
+	case TY_BIT_SET:
+	case TY_UNIT:
+		return;
+	case TY_SLICE:
+	case TY_DYN_ARRAY:
+	case TY_FIXED_ARRAY:
+		*has_array = true;
+		if (t.elem) scan_vir_theory_type(prog, *t.elem, has_array, has_general, vis);
+		return;
+	case TY_STRUCT: {
+		std::string key = "S:" + t.name;
+		if (!vis->insert(key).second) {
+			*has_general = true;
+			return;
+		}
+		const StructDef *sd = prog.find_struct(t.name);
+		if (!sd) {
+			*has_general = true;
+			return;
+		}
+		for (size_t i = 0; i < sd->fields.size(); i++) {
+			scan_vir_theory_type(prog, sd->fields[i].type, has_array, has_general, vis);
+		}
+		vis->erase(key);
+		return;
+	}
+	case TY_UNION: {
+		std::string key = "U:" + t.name;
+		if (!vis->insert(key).second) {
+			*has_general = true;
+			return;
+		}
+		const UnionDef *ud = prog.find_union(t.name);
+		if (!ud) {
+			*has_general = true;
+			return;
+		}
+		for (size_t i = 0; i < ud->variants.size(); i++) {
+			scan_vir_theory_type(prog, ud->variants[i], has_array, has_general, vis);
+		}
+		vis->erase(key);
+		return;
+	}
+	case TY_MAP:
+	case TY_MATH_INT:
+	case TY_FLOAT:
+	case TY_REF:
+		*has_general = true;
+		return;
+	}
+}
+
+static void scan_vir_theory_expr(const Program &prog, const ExprPtr &root, bool *has_array, bool *has_general, std::unordered_set<const Expr *> *vis) {
+	if (!root) return;
+	std::vector<const Expr *> stack;
+	stack.push_back(root.get());
+	std::unordered_set<std::string> tvis;
+	while (!stack.empty()) {
+		const Expr *e = stack.back();
+		stack.pop_back();
+		if (!e || !vis->insert(e).second) continue;
+		scan_vir_theory_type(prog, e->type, has_array, has_general, &tvis);
+		if (*has_general) return;
+		switch (e->kind) {
+		case EX_FORALL:
+		case EX_EXISTS:
+		case EX_INT_LIT:
+		case EX_MATH_INT:
+		case EX_MAP_MK:
+		case EX_MAP_LEN:
+		case EX_MAP_HAS:
+		case EX_MAP_GET:
+		case EX_MAP_SET:
+		case EX_MAP_DEL:
+		case EX_SLICE_SUB:
+		case EX_SPEC_CALL:
+			*has_general = true;
+			return;
+		case EX_SLICE_LEN:
+		case EX_SLICE_GET:
+		case EX_SLICE_SET:
+		case EX_SLICE_MK:
+		case EX_SLICE_CAP:
+			*has_array = true;
+			break;
+		default:
+			break;
+		}
+		for (size_t i = 0; i < e->args.size(); i++) {
+			if (e->args[i]) stack.push_back(e->args[i].get());
+		}
+	}
+}
+
 } // namespace smt_z3_impl
+
+static void collect_expr_vars(const ExprPtr &root, std::unordered_set<std::string> *out, std::unordered_set<const Expr *> *vis) {
+	if (!root) return;
+	std::vector<const Expr *> stack;
+	stack.push_back(root.get());
+	while (!stack.empty()) {
+		const Expr *e = stack.back();
+		stack.pop_back();
+		if (!e || !vis->insert(e).second) continue;
+		if (e->kind == EX_VAR) {
+			out->insert(e->name);
+			out->insert("old_" + e->name);
+		}
+		for (size_t i = 0; i < e->args.size(); i++) {
+			if (e->args[i]) stack.push_back(e->args[i].get());
+		}
+	}
+}
+
+static void smt_check_vc_chunk(
+	const z3::Api &z3api,
+	const Program &prog,
+	const std::vector<VC> &vcs,
+	size_t chunk_start,
+	size_t chunk_end,
+	const SmtOptions &opts,
+	uint32_t dump_base_index,
+	std::vector<CheckResult> *out
+) {
+	smt_z3_impl::ErrorSlotScope err_scope(&z3api);
+	smt_z3_impl::SmtEncoder enc(z3api, prog);
+	if (!enc.init()) {
+		for (size_t k = chunk_start; k < chunk_end; k++) {
+			CheckResult &res = (*out)[k];
+			res.obligation = vcs[k].obligation;
+			res.status = CHECK_ERROR;
+			res.message = enc.error_msg;
+		}
+		return;
+	}
+
+	{
+		enc.use_field_pruning = true;
+		std::unordered_map<const Expr *, int> vis;
+		for (size_t k = chunk_start; k < chunk_end; k++) {
+			for (size_t i = 0; i < vcs[k].assumptions.size(); i++) {
+				enc.analyze_expr_rec(vcs[k].assumptions[i], 1, &vis);
+			}
+			enc.analyze_expr_rec(vcs[k].goal, -1, &vis);
+		}
+	}
+
+	size_t common_prefix = vcs[chunk_start].assumptions.size();
+	for (size_t k = chunk_start + 1; k < chunk_end && common_prefix > 0; k++) {
+		size_t lim = vcs[k].assumptions.size() < common_prefix ? vcs[k].assumptions.size() : common_prefix;
+		size_t match = 0;
+		while (match < lim && vcs[chunk_start].assumptions[match].get() == vcs[k].assumptions[match].get()) {
+			match++;
+		}
+		common_prefix = match;
+	}
+
+	std::unordered_map<std::string, Type> env_type_map;
+	for (size_t k = chunk_start; k < chunk_end; k++) {
+		for (size_t i = 0; i < vcs[k].env.size(); i++) {
+			if (env_type_map.find(vcs[k].env[i].first) == env_type_map.end()) {
+				env_type_map[vcs[k].env[i].first] = vcs[k].env[i].second;
+			}
+		}
+	}
+
+	std::unordered_set<std::string> base_vars;
+	{
+		std::unordered_set<const Expr *> vis;
+		for (size_t i = 0; i < common_prefix; i++) {
+			collect_expr_vars(vcs[chunk_start].assumptions[i], &base_vars, &vis);
+		}
+	}
+
+	for (std::unordered_set<std::string>::const_iterator it = base_vars.begin(); it != base_vars.end(); ++it) {
+		std::unordered_map<std::string, Type>::const_iterator tit = env_type_map.find(*it);
+		if (tit == env_type_map.end()) continue;
+		if (!enc.declare_env_var(tit->first, tit->second, true)) {
+			for (size_t m = chunk_start; m < chunk_end; m++) {
+				CheckResult &res = (*out)[m];
+				res.obligation = vcs[m].obligation;
+				res.status = CHECK_ERROR;
+				res.message = enc.error_msg;
+			}
+			return;
+		}
+	}
+
+	bool base_unsat = false;
+	for (size_t i = 0; i < common_prefix; i++) {
+		z3::Ast a = enc.encode_expr(vcs[chunk_start].assumptions[i]);
+		if (!a || enc.check_z3_err()) {
+			for (size_t m = chunk_start; m < chunk_end; m++) {
+				CheckResult &res = (*out)[m];
+				res.obligation = vcs[m].obligation;
+				res.status = CHECK_ERROR;
+				res.message = enc.error_msg;
+			}
+			return;
+		}
+		enc.add_assert(a);
+	}
+
+	std::vector<z3::Ast> base_asserts;
+	base_asserts.reserve(enc.pending_asserts.size());
+	for (size_t i = 0; i < enc.pending_asserts.size(); i++) {
+		z3::Ast sa = z3api.simplify ? z3api.simplify(enc.ctx, enc.pending_asserts[i]) : enc.pending_asserts[i];
+		if (!sa || enc.check_z3_err()) {
+			for (size_t m = chunk_start; m < chunk_end; m++) {
+				CheckResult &res = (*out)[m];
+				res.obligation = vcs[m].obligation;
+				res.status = CHECK_ERROR;
+				res.message = enc.error_msg;
+			}
+			return;
+		}
+		int bv = z3api.get_bool_value(enc.ctx, sa);
+		if (bv == z3::L_TRUE) continue;
+		if (bv == z3::L_FALSE) {
+			base_unsat = true;
+			break;
+		}
+		base_asserts.push_back(sa);
+	}
+	enc.pending_asserts.clear();
+
+	if (base_unsat) {
+		for (size_t k = chunk_start; k < chunk_end; k++) {
+			(*out)[k].obligation = vcs[k].obligation;
+			(*out)[k].status = CHECK_PROVED;
+		}
+		return;
+	}
+
+	smt_z3_impl::AstTheoryProfile base_prof;
+	z3::Sort bool_s = z3api.mk_bool_sort(enc.ctx);
+	z3::Sort bv1_s = z3api.mk_bv_sort(enc.ctx, 1);
+	z3::Sort arr_s = z3api.mk_array_sort(enc.ctx, bv1_s, bv1_s);
+	z3::Sort int_s = z3api.mk_int_sort(enc.ctx);
+	z3::Sort uninterp_s = z3api.mk_uninterpreted_sort(enc.ctx, enc.mk_sym("__uninterp_probe"));
+	z3::Ast probe = z3api.mk_fresh_const(enc.ctx, "__logic_probe", bool_s);
+	base_prof.bool_sk = z3api.get_sort_kind(enc.ctx, bool_s);
+	base_prof.bv_sk = z3api.get_sort_kind(enc.ctx, bv1_s);
+	base_prof.arr_sk = z3api.get_sort_kind(enc.ctx, arr_s);
+	base_prof.int_sk = z3api.get_sort_kind(enc.ctx, int_s);
+	base_prof.uninterp_sk = z3api.get_sort_kind(enc.ctx, uninterp_s);
+	base_prof.app_ak = z3api.get_ast_kind(enc.ctx, probe);
+	base_prof.uninterp_dk = z3api.get_decl_kind(enc.ctx, z3api.get_app_decl(enc.ctx, z3api.to_app(enc.ctx, probe)));
+
+	int and_dk = -1;
+	int sleq_dk = -1;
+	int uleq_dk = -1;
+	{
+		z3::Ast p_bv = z3api.mk_fresh_const(enc.ctx, "__p_bv", bv1_s);
+		z3::Ast p_b = z3api.mk_fresh_const(enc.ctx, "__p_b", bool_s);
+		z3::Ast pa[2] = {p_b, p_b};
+		z3::Ast a_ast = z3api.mk_and(enc.ctx, 2, pa);
+		z3::Ast s_ast = z3api.mk_bvsle(enc.ctx, p_bv, p_bv);
+		z3::Ast u_ast = z3api.mk_bvule(enc.ctx, p_bv, p_bv);
+		if (a_ast) and_dk = z3api.get_decl_kind(enc.ctx, z3api.get_app_decl(enc.ctx, z3api.to_app(enc.ctx, a_ast)));
+		if (s_ast) sleq_dk = z3api.get_decl_kind(enc.ctx, z3api.get_app_decl(enc.ctx, z3api.to_app(enc.ctx, s_ast)));
+		if (u_ast) uleq_dk = z3api.get_decl_kind(enc.ctx, z3api.get_app_decl(enc.ctx, z3api.to_app(enc.ctx, u_ast)));
+	}
+	auto assert_antisym_eqs = [&](z3::Solver sv, const std::vector<z3::Ast> *v1, const std::vector<z3::Ast> *v2) {
+		std::vector<z3::Ast> work;
+		if (v1) work.insert(work.end(), v1->begin(), v1->end());
+		if (v2) work.insert(work.end(), v2->begin(), v2->end());
+		struct PairHash {
+			size_t operator()(const std::pair<z3::Ast, z3::Ast> &p) const {
+				size_t h1 = std::hash<const void *>()(p.first);
+				size_t h2 = std::hash<const void *>()(p.second);
+				return h1 ^ (h2 + 0x9e3779b9U + (h1 << 6) + (h1 >> 2));
+			}
+		};
+		std::unordered_set<std::pair<z3::Ast, z3::Ast>, PairHash> seen_s;
+		std::unordered_set<std::pair<z3::Ast, z3::Ast>, PairHash> seen_u;
+		while (!work.empty()) {
+			z3::Ast cur = work.back();
+			work.pop_back();
+			if (!cur || z3api.get_ast_kind(enc.ctx, cur) != base_prof.app_ak) continue;
+			z3::App app = z3api.to_app(enc.ctx, cur);
+			z3::FuncDecl d = z3api.get_app_decl(enc.ctx, app);
+			int dk = z3api.get_decl_kind(enc.ctx, d);
+			unsigned nargs = z3api.get_app_num_args(enc.ctx, app);
+			if (dk == and_dk) {
+				for (unsigned i = 0; i < nargs; i++) {
+					work.push_back(z3api.get_app_arg(enc.ctx, app, i));
+				}
+			} else if ((dk == sleq_dk || dk == uleq_dk) && nargs == 2) {
+				z3::Ast lhs = z3api.get_app_arg(enc.ctx, app, 0);
+				z3::Ast rhs = z3api.get_app_arg(enc.ctx, app, 1);
+				if (lhs == rhs) continue;
+				std::unordered_set<std::pair<z3::Ast, z3::Ast>, PairHash> &tbl = (dk == sleq_dk) ? seen_s : seen_u;
+				if (tbl.count(std::make_pair(rhs, lhs)) > 0) {
+					z3api.solver_assert(enc.ctx, sv, z3api.mk_eq(enc.ctx, lhs, rhs));
+				} else {
+					tbl.insert(std::make_pair(lhs, rhs));
+				}
+			}
+		}
+	};
+
+	auto ast_has_quant = [&](z3::Ast a, bool *out_array, bool *out_non_bv, bool *out_general_sort, bool *out_uf) -> bool {
+		smt_z3_impl::AstTheoryProfile p;
+		p.bool_sk = base_prof.bool_sk;
+		p.bv_sk = base_prof.bv_sk;
+		p.arr_sk = base_prof.arr_sk;
+		p.int_sk = base_prof.int_sk;
+		p.uninterp_sk = base_prof.uninterp_sk;
+		p.app_ak = base_prof.app_ak;
+		p.uninterp_dk = base_prof.uninterp_dk;
+		smt_z3_impl::classify_ast_rec(z3api, enc.ctx, a, &p);
+		if (out_array && p.has_array) *out_array = true;
+		if (out_non_bv && p.has_non_bv) *out_non_bv = true;
+		if (out_general_sort && p.has_general_sort) *out_general_sort = true;
+		if (out_uf && p.has_uf) *out_uf = true;
+		return p.has_quant;
+	};
+
+	std::vector<z3::Ast> base_qf_asserts;
+	std::vector<z3::Ast> base_bv_asserts;
+	std::vector<z3::Ast> base_quant_asserts;
+	std::vector<z3::Ast> chunk_global_qf_axioms;
+	std::vector<z3::Ast> chunk_global_bv_axioms;
+	std::vector<z3::Ast> chunk_global_quant_axioms;
+	bool base_qf_has_array = false;
+	bool base_qf_has_non_bv = false;
+	bool base_qf_has_int = false;
+	bool base_qf_has_uf = false;
+	bool global_qf_has_array = false;
+	bool global_qf_has_non_bv = false;
+	bool global_qf_has_int = false;
+	bool global_qf_has_uf = false;
+	auto ingest_global_axiom = [&](z3::Ast raw) -> bool {
+		z3::Ast sa = z3api.simplify ? z3api.simplify(enc.ctx, raw) : raw;
+		if (!sa || enc.check_z3_err()) return false;
+		int bv = z3api.get_bool_value(enc.ctx, sa);
+		if (bv == z3::L_TRUE) return true;
+		if (bv == z3::L_FALSE) {
+			base_unsat = true;
+			return true;
+		}
+		bool ha = false, hnb = false, hint = false, huf = false;
+		if (ast_has_quant(sa, &ha, &hnb, &hint, &huf)) {
+			chunk_global_quant_axioms.push_back(sa);
+			base_prof.has_quant = true;
+		} else {
+			chunk_global_qf_axioms.push_back(sa);
+			if (!ha && !hnb && !hint && !huf) {
+				chunk_global_bv_axioms.push_back(sa);
+			}
+			if (ha) global_qf_has_array = true;
+			if (hnb) global_qf_has_non_bv = true;
+			if (hint) global_qf_has_int = true;
+			if (huf) global_qf_has_uf = true;
+		}
+		return true;
+	};
+	for (size_t i = 0; i < base_asserts.size(); i++) {
+		bool ha = false, hnb = false, hint = false, huf = false;
+		if (ast_has_quant(base_asserts[i], &ha, &hnb, &hint, &huf)) {
+			base_quant_asserts.push_back(base_asserts[i]);
+			base_prof.has_quant = true;
+		} else {
+			base_qf_asserts.push_back(base_asserts[i]);
+			if (!ha && !hnb && !hint && !huf) {
+				base_bv_asserts.push_back(base_asserts[i]);
+			}
+			if (ha) base_qf_has_array = true;
+			if (hnb) base_qf_has_non_bv = true;
+			if (hint) base_qf_has_int = true;
+			if (huf) base_qf_has_uf = true;
+		}
+	}
+	for (size_t i = 0; i < enc.global_axioms.size(); i++) {
+		if (!ingest_global_axiom(enc.global_axioms[i])) {
+			for (size_t m = chunk_start; m < chunk_end; m++) {
+				CheckResult &res = (*out)[m];
+				res.obligation = vcs[m].obligation;
+				res.status = CHECK_ERROR;
+				res.message = enc.error_msg;
+			}
+			return;
+		}
+	}
+	enc.global_axioms.clear();
+	if (base_unsat) {
+		for (size_t k = chunk_start; k < chunk_end; k++) {
+			(*out)[k].obligation = vcs[k].obligation;
+			(*out)[k].status = CHECK_PROVED;
+		}
+		return;
+	}
+
+	struct FreshSolver {
+		const z3::Api *api;
+		z3::Context    ctx;
+		z3::Solver     s;
+		FreshSolver(const z3::Api *a, z3::Context c, z3::Solver sv) : api(a), ctx(c), s(sv) {
+			if (s) api->solver_inc_ref(ctx, s);
+		}
+		~FreshSolver() {
+			if (s) api->solver_dec_ref(ctx, s);
+		}
+	};
+
+	auto make_qf_solver = [&](bool need_array, bool need_non_bv, bool need_general_sort, bool need_uf) -> z3::Solver {
+		z3::Solver sv = nullptr;
+		if (!need_general_sort && !need_non_bv && !need_uf && z3api.mk_solver_for_logic) {
+			const char *lname = need_array ? "QF_ABV" : "QF_BV";
+			sv = z3api.mk_solver_for_logic(enc.ctx, enc.mk_sym(lname));
+		}
+		if (!sv) {
+			sv = z3api.mk_solver(enc.ctx);
+		}
+		return sv;
+	};
+
+	std::unordered_map<const Expr *, std::vector<std::string>> expr_vars_cache;
+	auto get_expr_vars = [&](const ExprPtr &ex) -> const std::vector<std::string> & {
+		std::unordered_map<const Expr *, std::vector<std::string>>::iterator it = expr_vars_cache.find(ex.get());
+		if (it != expr_vars_cache.end()) {
+			return it->second;
+		}
+		std::unordered_set<std::string> vs;
+		std::unordered_set<const Expr *> vis;
+		collect_expr_vars(ex, &vs, &vis);
+		std::vector<std::string> vec(vs.begin(), vs.end());
+		return expr_vars_cache.emplace(ex.get(), std::move(vec)).first->second;
+	};
+
+	struct HeavyNlChecker {
+		std::unordered_map<const Expr *, bool> cache;
+		static bool is_const_bv(const ExprPtr &ex) {
+			return ex && (ex->kind == EX_BV_LIT || ex->kind == EX_INT_LIT || ex->kind == EX_LEN_CONST);
+		}
+		static bool is_pow2_const_bv(const ExprPtr &ex) {
+			if (!ex || ex->kind != EX_BV_LIT) return false;
+			return ex->bv_val.hi == 0 && ex->bv_val.lo != 0 && (ex->bv_val.lo & (ex->bv_val.lo - 1ULL)) == 0;
+		}
+		bool check(const ExprPtr &ex) {
+			if (!ex) return false;
+			std::unordered_map<const Expr *, bool>::const_iterator it = cache.find(ex.get());
+			if (it != cache.end()) return it->second;
+			bool res = false;
+			if (ex->kind == EX_BINARY && ex->args.size() == 2) {
+				if (ex->bop == BOP_UDIV || ex->bop == BOP_SDIV || ex->bop == BOP_UREM || ex->bop == BOP_SREM) {
+					if (!is_pow2_const_bv(ex->args[1])) res = true;
+				} else if (ex->bop == BOP_MUL) {
+					if (!is_const_bv(ex->args[0]) && !is_const_bv(ex->args[1])) res = true;
+				}
+			} else if (ex->kind == EX_NO_OVERFLOW && ex->args.size() == 2) {
+				if (ex->ovf_op == OVF_MUL && !is_const_bv(ex->args[0]) && !is_const_bv(ex->args[1])) res = true;
+			}
+			if (!res) {
+				for (size_t i = 0; i < ex->args.size(); i++) {
+					if (check(ex->args[i])) {
+						res = true;
+						break;
+					}
+				}
+			}
+			cache[ex.get()] = res;
+			return res;
+		}
+	};
+	HeavyNlChecker nl_checker;
+	auto has_heavy_nl = [&](const ExprPtr &ex) -> bool {
+		return nl_checker.check(ex);
+	};
+
+	enc.in_vc_encode = true;
+	for (size_t k = chunk_start; k < chunk_end; k++) {
+		std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+		const VC &vc = vcs[k];
+		CheckResult &res = (*out)[k];
+		res.obligation = vc.obligation;
+
+		enc.has_error = false;
+		enc.error_msg.clear();
+		smt_z3_impl::g_smt_err_slot.has_error = false;
+		smt_z3_impl::g_smt_err_slot.msg[0] = '\0';
+		enc.pending_asserts.clear();
+		enc.expr_cache.clear();
+
+		// Stage 1: Monotonic cone-of-influence (COI) + nonlinear-assumption pruning.
+		// Dropping irrelevant or nonlinear assumptions is strictly sound (monotonicity): if UNSAT, full VC is UNSAT.
+		bool goal_has_nl = has_heavy_nl(vc.goal);
+		bool any_assume_nl = false;
+		if (!goal_has_nl) {
+			for (size_t i = 0; i < vc.assumptions.size(); i++) {
+				if (has_heavy_nl(vc.assumptions[i])) {
+					any_assume_nl = true;
+					break;
+				}
+			}
+		}
+		if ((vc.assumptions.size() > 48 || any_assume_nl) && opts.dump_smt_dir.empty()) {
+			std::unordered_set<std::string> rel_vars;
+			{
+				const std::vector<std::string> &gv = get_expr_vars(vc.goal);
+				for (size_t i = 0; i < gv.size(); i++) rel_vars.insert(gv[i]);
+			}
+			std::vector<bool> sel(vc.assumptions.size(), false);
+			size_t sel_count = 0;
+			size_t skipped_nl = 0;
+			size_t max_worth = any_assume_nl ? vc.assumptions.size() : (vc.assumptions.size() * 3) / 4;
+			int max_passes = any_assume_nl ? 4 : 3;
+			for (int pass = 0; pass < max_passes && sel_count < max_worth; pass++) {
+				bool changed = false;
+				for (size_t ri = vc.assumptions.size(); ri > 0; ri--) {
+					size_t i = ri - 1;
+					if (sel[i]) continue;
+					if (!goal_has_nl && has_heavy_nl(vc.assumptions[i])) {
+						skipped_nl++;
+						continue;
+					}
+					const std::vector<std::string> &av = get_expr_vars(vc.assumptions[i]);
+					bool hit = false;
+					for (size_t j = 0; j < av.size(); j++) {
+						if (rel_vars.count(av[j]) > 0) {
+							hit = true;
+							break;
+						}
+					}
+					if (hit) {
+						sel[i] = true;
+						sel_count++;
+						changed = true;
+						for (size_t j = 0; j < av.size(); j++) rel_vars.insert(av[j]);
+						if (sel_count >= max_worth) break;
+					}
+				}
+				if (!changed) break;
+			}
+			if (sel_count > 0 && (skipped_nl > 0 || sel_count < max_worth)) {
+				std::vector<z3::Ast> s1_qf;
+				std::vector<z3::Ast> s1_bv;
+				std::vector<z3::Ast> s1_quant;
+				bool s1_arr = global_qf_has_array;
+				bool s1_nbv = global_qf_has_non_bv;
+				bool s1_int = global_qf_has_int;
+				bool s1_uf = global_qf_has_uf;
+				bool s1_goal_quant = false;
+				bool s1_goal_pure_bv = true;
+				bool s1_trivial = false;
+				bool s1_err = false;
+				auto push_s1 = [&](z3::Ast a, bool is_g) -> bool {
+					z3::Ast sa = z3api.simplify ? z3api.simplify(enc.ctx, a) : a;
+					if (!sa || enc.check_z3_err()) { s1_err = true; return false; }
+					int bv = z3api.get_bool_value(enc.ctx, sa);
+					if (bv == z3::L_TRUE) return true;
+					if (bv == z3::L_FALSE) { s1_trivial = true; return true; }
+					bool ha = false, hnb = false, hint = false, huf = false;
+					if (ast_has_quant(sa, &ha, &hnb, &hint, &huf)) {
+						s1_quant.push_back(sa);
+						if (is_g) {
+							s1_goal_quant = true;
+							s1_goal_pure_bv = false;
+						}
+					} else {
+						s1_qf.push_back(sa);
+						if (!ha && !hnb && !hint && !huf) {
+							s1_bv.push_back(sa);
+						} else if (is_g) {
+							s1_goal_pure_bv = false;
+						}
+						if (ha) s1_arr = true;
+						if (hnb) s1_nbv = true;
+						if (hint) s1_int = true;
+						if (huf) s1_uf = true;
+					}
+					return true;
+				};
+				for (std::unordered_set<std::string>::const_iterator vit = rel_vars.begin(); vit != rel_vars.end(); ++vit) {
+					std::unordered_map<std::string, Type>::const_iterator tit = env_type_map.find(*vit);
+					if (tit == env_type_map.end()) continue;
+					if (!enc.declare_env_var(tit->first, tit->second, false)) { s1_err = true; break; }
+					std::unordered_map<std::string, std::vector<z3::Ast>>::const_iterator wfit = enc.var_wf_asserts.find(tit->first);
+					if (wfit != enc.var_wf_asserts.end()) {
+						for (size_t wi = 0; wi < wfit->second.size(); wi++) {
+							if (!push_s1(wfit->second[wi], false) || s1_trivial) break;
+						}
+					}
+					if (s1_err || s1_trivial) break;
+				}
+				if (!s1_err && !s1_trivial) {
+					for (size_t i = 0; i < vc.assumptions.size(); i++) {
+						if (!sel[i]) continue;
+						z3::Ast a = enc.encode_expr(vc.assumptions[i]);
+						if (!a || enc.check_z3_err()) { s1_err = true; break; }
+						if (!push_s1(a, false) || s1_trivial) break;
+					}
+				}
+				if (!s1_err && !s1_trivial) {
+					std::vector<z3::Ast> s1_ng;
+					if (!enc.encode_negated_goal(vc.goal, &s1_ng) || enc.check_z3_err()) {
+						s1_err = true;
+					} else {
+						for (size_t i = 0; i < s1_ng.size(); i++) {
+							if (!push_s1(s1_ng[i], true) || s1_trivial) break;
+						}
+					}
+				}
+				if (!s1_err && !s1_trivial) {
+					for (size_t i = 0; i < enc.pending_asserts.size(); i++) {
+						if (!push_s1(enc.pending_asserts[i], false) || s1_trivial) break;
+					}
+				}
+				enc.pending_asserts.clear();
+				for (size_t i = 0; i < enc.global_axioms.size(); i++) {
+					if (!ingest_global_axiom(enc.global_axioms[i])) { s1_err = true; break; }
+				}
+				enc.global_axioms.clear();
+				if (base_unsat) s1_trivial = true;
+				if (!s1_err && s1_trivial) {
+					res.status = CHECK_PROVED;
+					res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
+					continue;
+				}
+				if (!s1_err) {
+					bool s1_proved = false;
+					SmtOptions s1_opts = opts;
+					if (s1_opts.rlimit > 1000000U) s1_opts.rlimit = 1000000U;
+					if (s1_goal_pure_bv && (s1_arr || s1_nbv || s1_int || s1_uf || !s1_quant.empty()) && z3api.mk_solver_for_logic) {
+						FreshSolver bvg(&z3api, enc.ctx, z3api.mk_solver_for_logic(enc.ctx, enc.mk_sym("QF_BV")));
+						if (bvg.s) {
+							for (size_t i = 0; i < chunk_global_bv_axioms.size(); i++) z3api.solver_assert(enc.ctx, bvg.s, chunk_global_bv_axioms[i]);
+							for (size_t i = 0; i < s1_bv.size(); i++) z3api.solver_assert(enc.ctx, bvg.s, s1_bv[i]);
+							assert_antisym_eqs(bvg.s, &s1_bv, nullptr);
+							if (!enc.check_z3_err()) {
+								smt_z3_impl::apply_solver_params(z3api, enc.ctx, bvg.s, s1_opts, false, false, true);
+								if (z3api.solver_check(enc.ctx, bvg.s) == z3::L_FALSE && !enc.check_z3_err()) {
+									s1_proved = true;
+								}
+							}
+						}
+					}
+					if (!s1_proved && !s1_goal_quant) {
+						bool q_arr = s1_arr || global_qf_has_array;
+						bool q_nbv = s1_nbv || global_qf_has_non_bv;
+						bool q_int = s1_int || global_qf_has_int;
+						bool q_uf = s1_uf || global_qf_has_uf;
+						FreshSolver qfg(&z3api, enc.ctx, make_qf_solver(q_arr, q_nbv, q_int, q_uf));
+						if (qfg.s) {
+							for (size_t i = 0; i < chunk_global_qf_axioms.size(); i++) z3api.solver_assert(enc.ctx, qfg.s, chunk_global_qf_axioms[i]);
+							for (size_t i = 0; i < s1_qf.size(); i++) z3api.solver_assert(enc.ctx, qfg.s, s1_qf[i]);
+							assert_antisym_eqs(qfg.s, &s1_qf, nullptr);
+							if (!enc.check_z3_err()) {
+								smt_z3_impl::apply_solver_params(z3api, enc.ctx, qfg.s, s1_opts, false, false, true);
+								if (z3api.solver_check(enc.ctx, qfg.s) == z3::L_FALSE && !enc.check_z3_err()) {
+									s1_proved = true;
+								}
+							}
+						}
+					}
+					if (!s1_proved && (!s1_quant.empty() || !chunk_global_quant_axioms.empty())) {
+						FreshSolver gsg(&z3api, enc.ctx, z3api.mk_solver(enc.ctx));
+						if (gsg.s) {
+							for (size_t i = 0; i < chunk_global_qf_axioms.size(); i++) z3api.solver_assert(enc.ctx, gsg.s, chunk_global_qf_axioms[i]);
+							for (size_t i = 0; i < chunk_global_quant_axioms.size(); i++) z3api.solver_assert(enc.ctx, gsg.s, chunk_global_quant_axioms[i]);
+							for (size_t i = 0; i < s1_qf.size(); i++) z3api.solver_assert(enc.ctx, gsg.s, s1_qf[i]);
+							for (size_t i = 0; i < s1_quant.size(); i++) z3api.solver_assert(enc.ctx, gsg.s, s1_quant[i]);
+							assert_antisym_eqs(gsg.s, &s1_qf, nullptr);
+							if (!enc.check_z3_err()) {
+								smt_z3_impl::apply_solver_params(z3api, enc.ctx, gsg.s, s1_opts, enc.has_shifted_quant, true, true);
+								if (z3api.solver_check(enc.ctx, gsg.s) == z3::L_FALSE && !enc.check_z3_err()) {
+									s1_proved = true;
+								}
+							}
+						}
+					}
+					if (s1_proved) {
+						res.status = CHECK_PROVED;
+						res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
+						continue;
+					}
+				}
+				enc.has_error = false;
+				enc.error_msg.clear();
+				smt_z3_impl::g_smt_err_slot.has_error = false;
+				smt_z3_impl::g_smt_err_slot.msg[0] = '\0';
+				enc.pending_asserts.clear();
+				enc.expr_cache.clear();
+			}
+		}
+
+		std::vector<z3::Ast> vc_qf_asserts;
+		std::vector<z3::Ast> vc_bv_asserts;
+		std::vector<z3::Ast> vc_quant_asserts;
+		bool vc_qf_has_array = false;
+		bool vc_qf_has_non_bv = false;
+		bool vc_qf_has_int = false;
+		bool vc_qf_has_uf = false;
+		bool goal_has_quant = false;
+		bool goal_is_pure_bv = true;
+		bool trivial_proved = false;
+		bool encode_err = false;
+
+		auto push_vc_ast = [&](z3::Ast a, bool is_goal_part) -> bool {
+			z3::Ast sa = z3api.simplify ? z3api.simplify(enc.ctx, a) : a;
+			if (!sa || enc.check_z3_err()) {
+				encode_err = true;
+				return false;
+			}
+			int bv = z3api.get_bool_value(enc.ctx, sa);
+			if (bv == z3::L_TRUE) return true;
+			if (bv == z3::L_FALSE) {
+				trivial_proved = true;
+				return true;
+			}
+			bool ha = false, hnb = false, hint = false, huf = false;
+			if (ast_has_quant(sa, &ha, &hnb, &hint, &huf)) {
+				vc_quant_asserts.push_back(sa);
+				if (is_goal_part) {
+					goal_has_quant = true;
+					goal_is_pure_bv = false;
+				}
+			} else {
+				vc_qf_asserts.push_back(sa);
+				if (!ha && !hnb && !hint && !huf) {
+					vc_bv_asserts.push_back(sa);
+				} else if (is_goal_part) {
+					goal_is_pure_bv = false;
+				}
+				if (ha) vc_qf_has_array = true;
+				if (hnb) vc_qf_has_non_bv = true;
+				if (hint) vc_qf_has_int = true;
+				if (huf) vc_qf_has_uf = true;
+			}
+			return true;
+		};
+
+		std::unordered_set<std::string> vc_vars;
+		for (size_t i = common_prefix; i < vc.assumptions.size(); i++) {
+			const std::vector<std::string> &av = get_expr_vars(vc.assumptions[i]);
+			for (size_t j = 0; j < av.size(); j++) vc_vars.insert(av[j]);
+		}
+		{
+			const std::vector<std::string> &gv = get_expr_vars(vc.goal);
+			for (size_t j = 0; j < gv.size(); j++) vc_vars.insert(gv[j]);
+		}
+		for (std::unordered_set<std::string>::const_iterator vit = vc_vars.begin(); vit != vc_vars.end(); ++vit) {
+			if (base_vars.count(*vit) > 0) continue;
+			std::unordered_map<std::string, Type>::const_iterator tit = env_type_map.find(*vit);
+			if (tit == env_type_map.end()) continue;
+			if (!enc.declare_env_var(tit->first, tit->second, false)) {
+				encode_err = true;
+				break;
+			}
+			std::unordered_map<std::string, std::vector<z3::Ast>>::const_iterator wfit = enc.var_wf_asserts.find(tit->first);
+			if (wfit != enc.var_wf_asserts.end()) {
+				for (size_t wi = 0; wi < wfit->second.size(); wi++) {
+					if (!push_vc_ast(wfit->second[wi], false) || trivial_proved) break;
+				}
+			}
+			if (encode_err || trivial_proved) break;
+		}
+
+		if (!encode_err && !trivial_proved) {
+			for (size_t i = common_prefix; i < vc.assumptions.size(); i++) {
+				z3::Ast a = enc.encode_expr(vc.assumptions[i]);
+				if (!a || enc.check_z3_err()) {
+					encode_err = true;
+					break;
+				}
+				if (!push_vc_ast(a, false) || trivial_proved) break;
+			}
+		}
+
+		auto flush_pending_vc = [&]() -> bool {
+			for (size_t i = 0; i < enc.pending_asserts.size(); i++) {
+				if (!push_vc_ast(enc.pending_asserts[i], false)) return false;
+				if (trivial_proved) break;
+			}
+			enc.pending_asserts.clear();
+			for (size_t i = 0; i < enc.global_axioms.size(); i++) {
+				if (!ingest_global_axiom(enc.global_axioms[i])) {
+					encode_err = true;
+					return false;
+				}
+			}
+			enc.global_axioms.clear();
+			if (base_unsat) trivial_proved = true;
+			return true;
+		};
+
+		if (encode_err) {
+			res.status = CHECK_ERROR;
+			res.message = enc.error_msg;
+			res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
+			enc.pending_asserts.clear();
+			enc.global_axioms.clear();
+			continue;
+		}
+		if (trivial_proved) {
+			enc.pending_asserts.clear();
+			enc.global_axioms.clear();
+			res.status = CHECK_PROVED;
+			res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
+			continue;
+		}
+
+		std::vector<z3::Ast> neg_goal_parts;
+		if (!enc.encode_negated_goal(vc.goal, &neg_goal_parts) || enc.check_z3_err()) {
+			res.status = CHECK_ERROR;
+			res.message = enc.error_msg;
+			res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
+			enc.pending_asserts.clear();
+			enc.global_axioms.clear();
+			continue;
+		}
+		for (size_t i = 0; i < neg_goal_parts.size(); i++) {
+			if (!push_vc_ast(neg_goal_parts[i], true) || trivial_proved) break;
+		}
+		if (!encode_err && !trivial_proved) {
+			flush_pending_vc();
+		}
+
+		if (encode_err) {
+			res.status = CHECK_ERROR;
+			res.message = enc.error_msg;
+			res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
+			enc.pending_asserts.clear();
+			enc.global_axioms.clear();
+			continue;
+		}
+		if (trivial_proved) {
+			enc.pending_asserts.clear();
+			enc.global_axioms.clear();
+			res.status = CHECK_PROVED;
+			res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
+			continue;
+		}
+
+		bool eff_qf_has_array = base_qf_has_array || global_qf_has_array || vc_qf_has_array;
+		bool eff_qf_has_non_bv = base_qf_has_non_bv || global_qf_has_non_bv || vc_qf_has_non_bv;
+		bool eff_qf_has_int = base_qf_has_int || global_qf_has_int || vc_qf_has_int;
+		bool eff_qf_has_uf = base_qf_has_uf || global_qf_has_uf || vc_qf_has_uf;
+		bool has_quant_assumes = !base_quant_asserts.empty() || !chunk_global_quant_axioms.empty() || !vc_quant_asserts.empty();
+
+		bool can_try_bv_proj = goal_is_pure_bv && (eff_qf_has_array || eff_qf_has_non_bv || eff_qf_has_int || eff_qf_has_uf || has_quant_assumes) && z3api.mk_solver_for_logic != nullptr;
+		auto try_bv_projection = [&](uint32_t max_rl) -> bool {
+			if (!can_try_bv_proj) return false;
+			FreshSolver bvg(&z3api, enc.ctx, z3api.mk_solver_for_logic(enc.ctx, enc.mk_sym("QF_BV")));
+			if (!bvg.s) return false;
+			for (size_t i = 0; i < base_bv_asserts.size(); i++) z3api.solver_assert(enc.ctx, bvg.s, base_bv_asserts[i]);
+			for (size_t i = 0; i < chunk_global_bv_axioms.size(); i++) z3api.solver_assert(enc.ctx, bvg.s, chunk_global_bv_axioms[i]);
+			for (size_t i = 0; i < vc_bv_asserts.size(); i++) z3api.solver_assert(enc.ctx, bvg.s, vc_bv_asserts[i]);
+			assert_antisym_eqs(bvg.s, &base_bv_asserts, &vc_bv_asserts);
+			bool proved = false;
+			if (!enc.check_z3_err()) {
+				SmtOptions bv_opts = opts;
+				if (bv_opts.rlimit > max_rl) bv_opts.rlimit = max_rl;
+				smt_z3_impl::apply_solver_params(z3api, enc.ctx, bvg.s, bv_opts, false, false, true);
+				if (z3api.solver_check(enc.ctx, bvg.s) == z3::L_FALSE && !enc.check_z3_err()) {
+					proved = true;
+				}
+			}
+			enc.has_error = false;
+			enc.error_msg.clear();
+			smt_z3_impl::g_smt_err_slot.has_error = false;
+			smt_z3_impl::g_smt_err_slot.msg[0] = '\0';
+			return proved;
+		};
+		// For large non-BV VCs with pure-BV goals, try fast QF_BV projection first to avoid heavy datatype/array setup.
+		bool tried_bv_proj = false;
+		if (can_try_bv_proj && (base_qf_asserts.size() + vc_qf_asserts.size() > 64)) {
+			tried_bv_proj = true;
+			if (try_bv_projection(6000000U)) {
+				res.status = CHECK_PROVED;
+				res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
+				continue;
+			}
+		}
+
+		if (!goal_has_quant) {
+			FreshSolver qfg(&z3api, enc.ctx, make_qf_solver(eff_qf_has_array, eff_qf_has_non_bv, eff_qf_has_int, eff_qf_has_uf));
+			if (!qfg.s) {
+				res.status = CHECK_ERROR;
+				res.message = "Z3_mk_solver returned null";
+				res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
+				continue;
+			}
+			for (size_t i = 0; i < base_qf_asserts.size(); i++) {
+				z3api.solver_assert(enc.ctx, qfg.s, base_qf_asserts[i]);
+			}
+			for (size_t i = 0; i < chunk_global_qf_axioms.size(); i++) {
+				z3api.solver_assert(enc.ctx, qfg.s, chunk_global_qf_axioms[i]);
+			}
+			for (size_t i = 0; i < vc_qf_asserts.size(); i++) {
+				z3api.solver_assert(enc.ctx, qfg.s, vc_qf_asserts[i]);
+			}
+			assert_antisym_eqs(qfg.s, &base_qf_asserts, &vc_qf_asserts);
+			if (enc.check_z3_err()) {
+				res.status = CHECK_ERROR;
+				res.message = enc.error_msg;
+				res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
+				continue;
+			}
+			if (!opts.dump_smt_dir.empty() && !has_quant_assumes) {
+				const char *s = z3api.solver_to_string(enc.ctx, qfg.s);
+				if (s) {
+					std::string content(s);
+					content += "\n(check-sat)\n";
+					std::string path = opts.dump_smt_dir + "/" +
+						smt_z3_impl::sanitize_filename(vc.obligation.proc_name) + "_" +
+						std::to_string(dump_base_index + (uint32_t)k) + ".smt2";
+					std::string dump_err;
+					if (!smt_z3_impl::write_text_file(path, content, &dump_err)) {
+						res.status = CHECK_ERROR;
+						res.message = dump_err;
+						res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
+						continue;
+					}
+				}
+			}
+			SmtOptions qf_opts = opts;
+			if (has_quant_assumes && qf_opts.rlimit > 10000000U) {
+				qf_opts.rlimit = 10000000U;
+			}
+			smt_z3_impl::apply_solver_params(z3api, enc.ctx, qfg.s, qf_opts, false, false, true);
+			int qstatus = z3api.solver_check(enc.ctx, qfg.s);
+			if (enc.check_z3_err()) {
+				res.status = CHECK_ERROR;
+				res.message = enc.error_msg;
+				res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
+				continue;
+			}
+			if (qstatus == z3::L_FALSE) {
+				res.status = CHECK_PROVED;
+				res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
+				continue;
+			}
+			if (qstatus == z3::L_UNDEF && can_try_bv_proj && !tried_bv_proj) {
+				tried_bv_proj = true;
+				if (try_bv_projection(10000000U)) {
+					res.status = CHECK_PROVED;
+					res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
+					continue;
+				}
+			}
+			if (!has_quant_assumes) {
+				if (qstatus == z3::L_TRUE) {
+					res.status = CHECK_REFUTED;
+					z3::Model model = z3api.solver_get_model(enc.ctx, qfg.s);
+					if (model) {
+						z3api.model_inc_ref(enc.ctx, model);
+						enc.extract_counterexample(model, vc, &res.model);
+						z3api.model_dec_ref(enc.ctx, model);
+					}
+					if (enc.check_z3_err()) {
+						res.message = enc.error_msg;
+					}
+				} else {
+					res.status = CHECK_UNKNOWN;
+					const char *reason = z3api.solver_get_reason_unknown(enc.ctx, qfg.s);
+					res.message = reason ? reason : "solver returned unknown";
+				}
+				res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
+				continue;
+			}
+		}
+
+		auto run_general_check = [&](bool enable_em, bool limit_qi, bool do_dump, int *out_status, z3::Model *out_model, std::string *out_reason) -> bool {
+			FreshSolver gsg(&z3api, enc.ctx, z3api.mk_solver(enc.ctx));
+			if (!gsg.s) {
+				enc.fail("Z3_mk_solver returned null");
+				return false;
+			}
+			for (size_t i = 0; i < base_qf_asserts.size(); i++) z3api.solver_assert(enc.ctx, gsg.s, base_qf_asserts[i]);
+			for (size_t i = 0; i < chunk_global_qf_axioms.size(); i++) z3api.solver_assert(enc.ctx, gsg.s, chunk_global_qf_axioms[i]);
+			for (size_t i = 0; i < base_quant_asserts.size(); i++) z3api.solver_assert(enc.ctx, gsg.s, base_quant_asserts[i]);
+			for (size_t i = 0; i < chunk_global_quant_axioms.size(); i++) z3api.solver_assert(enc.ctx, gsg.s, chunk_global_quant_axioms[i]);
+			for (size_t i = 0; i < vc_qf_asserts.size(); i++) z3api.solver_assert(enc.ctx, gsg.s, vc_qf_asserts[i]);
+			for (size_t i = 0; i < vc_quant_asserts.size(); i++) z3api.solver_assert(enc.ctx, gsg.s, vc_quant_asserts[i]);
+			assert_antisym_eqs(gsg.s, &base_qf_asserts, &vc_qf_asserts);
+			if (enc.check_z3_err()) return false;
+			if (do_dump && !opts.dump_smt_dir.empty()) {
+				const char *s = z3api.solver_to_string(enc.ctx, gsg.s);
+				if (s) {
+					std::string content(s);
+					content += "\n(check-sat)\n";
+					std::string path = opts.dump_smt_dir + "/" +
+						smt_z3_impl::sanitize_filename(vc.obligation.proc_name) + "_" +
+						std::to_string(dump_base_index + (uint32_t)k) + ".smt2";
+					std::string dump_err;
+					if (!smt_z3_impl::write_text_file(path, content, &dump_err)) {
+						enc.fail(dump_err);
+						return false;
+					}
+				}
+			}
+			smt_z3_impl::apply_solver_params(z3api, enc.ctx, gsg.s, opts, limit_qi, true, enable_em);
+			int st = z3api.solver_check(enc.ctx, gsg.s);
+			if (enc.check_z3_err()) return false;
+			*out_status = st;
+			if (st == z3::L_TRUE && out_model) {
+				z3::Model m = z3api.solver_get_model(enc.ctx, gsg.s);
+				if (m) {
+					z3api.model_inc_ref(enc.ctx, m);
+					*out_model = m;
+				}
+			} else if (st != z3::L_FALSE && out_reason) {
+				const char *reason = z3api.solver_get_reason_unknown(enc.ctx, gsg.s);
+				*out_reason = reason ? reason : "solver returned unknown";
+			}
+			return true;
+		};
+
+		bool vc_has_quant = has_quant_assumes || goal_has_quant;
+		bool limit_qi = enc.has_shifted_quant && vc_has_quant;
+		int status = z3::L_UNDEF;
+		z3::Model model = nullptr;
+		std::string unk_reason;
+
+		if (!run_general_check(true, limit_qi, true, &status, &model, &unk_reason)) {
+			if (model) z3api.model_dec_ref(enc.ctx, model);
+			res.status = CHECK_ERROR;
+			res.message = enc.error_msg;
+			res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
+			continue;
+		}
+
+		if (status == z3::L_UNDEF && vc_has_quant && z3api.params_set_bool) {
+			if (model) { z3api.model_dec_ref(enc.ctx, model); model = nullptr; }
+			unk_reason.clear();
+			if (!run_general_check(false, false, false, &status, &model, &unk_reason)) {
+				if (model) z3api.model_dec_ref(enc.ctx, model);
+				res.status = CHECK_ERROR;
+				res.message = enc.error_msg;
+				res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
+				continue;
+			}
+		}
+
+		if (status == z3::L_FALSE) {
+			res.status = CHECK_PROVED;
+		} else if (status == z3::L_TRUE) {
+			res.status = CHECK_REFUTED;
+			if (model) {
+				enc.extract_counterexample(model, vc, &res.model);
+			}
+			if (enc.check_z3_err()) {
+				res.message = enc.error_msg;
+			}
+		} else {
+			res.status = CHECK_UNKNOWN;
+			res.message = unk_reason.empty() ? "solver returned unknown" : unk_reason;
+		}
+		if (model) z3api.model_dec_ref(enc.ctx, model);
+
+		res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
+	}
+}
+
+void smt_check_func_vcs(
+	const z3::Api &z3api,
+	const Program &prog,
+	const std::vector<VC> &vcs,
+	const SmtOptions &opts,
+	uint32_t dump_base_index,
+	std::vector<CheckResult> *out
+) {
+	if (!out) return;
+	out->clear();
+	out->resize(vcs.size());
+	if (vcs.empty()) return;
+
+	if (!z3api.loaded) {
+		for (size_t k = 0; k < vcs.size(); k++) {
+			CheckResult &res = (*out)[k];
+			res.obligation = vcs[k].obligation;
+			res.status = CHECK_ERROR;
+			res.message = z3api.load_error.empty() ? "Z3 library not loaded" : z3api.load_error;
+		}
+		return;
+	}
+
+	const size_t CHUNK_SIZE = 16;
+	for (size_t start = 0; start < vcs.size(); start += CHUNK_SIZE) {
+		size_t end = start + CHUNK_SIZE;
+		if (end > vcs.size()) end = vcs.size();
+		smt_check_vc_chunk(z3api, prog, vcs, start, end, opts, dump_base_index, out);
+	}
+}
 
 CheckResult smt_check_vc(
 	const z3::Api &z3api,
@@ -3434,213 +4847,17 @@ CheckResult smt_check_vc(
 	const SmtOptions &opts,
 	uint32_t dump_index
 ) {
-	std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+	std::vector<VC> single;
+	single.push_back(vc);
+	std::vector<CheckResult> results;
+	smt_check_func_vcs(z3api, prog, single, opts, dump_index, &results);
+	if (!results.empty()) {
+		return results[0];
+	}
 	CheckResult res;
 	res.obligation = vc.obligation;
-
-	if (!z3api.loaded) {
-		res.status = CHECK_ERROR;
-		res.message = z3api.load_error.empty() ? "Z3 library not loaded" : z3api.load_error;
-		res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
-		return res;
-	}
-
-	smt_z3_impl::ErrorSlotScope err_scope(&z3api);
-	smt_z3_impl::SmtEncoder enc(z3api, prog);
-	if (!enc.init()) {
-		res.status = CHECK_ERROR;
-		res.message = enc.error_msg;
-		res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
-		return res;
-	}
-
-	enc.analyze_vc(vc);
-
-	for (size_t i = 0; i < vc.env.size(); i++) {
-		if (enc.referenced_vars.count(vc.env[i].first) == 0) continue;
-		if (!enc.declare_env_var(vc.env[i].first, vc.env[i].second)) {
-			res.status = CHECK_ERROR;
-			res.message = enc.error_msg;
-			res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
-			return res;
-		}
-	}
-
-	for (size_t i = 0; i < vc.assumptions.size(); i++) {
-		z3::Ast a = enc.encode_expr(vc.assumptions[i]);
-		if (!a || enc.check_z3_err()) {
-			res.status = CHECK_ERROR;
-			res.message = enc.error_msg;
-			res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
-			return res;
-		}
-		enc.add_assert(a);
-	}
-
-	z3::Ast goal = enc.encode_expr(vc.goal);
-	if (!goal || enc.check_z3_err()) {
-		res.status = CHECK_ERROR;
-		res.message = enc.error_msg;
-		res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
-		return res;
-	}
-	enc.add_assert(z3api.mk_not(enc.ctx, goal));
-
-	if (enc.check_z3_err()) {
-		res.status = CHECK_ERROR;
-		res.message = enc.error_msg;
-		res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
-		return res;
-	}
-
-	std::vector<z3::Ast> final_asserts;
-	final_asserts.reserve(enc.pending_asserts.size());
-	for (size_t i = 0; i < enc.pending_asserts.size(); i++) {
-		z3::Ast sa = z3api.simplify ? z3api.simplify(enc.ctx, enc.pending_asserts[i]) : enc.pending_asserts[i];
-		if (!sa || enc.check_z3_err()) {
-			res.status = CHECK_ERROR;
-			res.message = enc.error_msg;
-			res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
-			return res;
-		}
-		int bv = z3api.get_bool_value(enc.ctx, sa);
-		if (bv == z3::L_TRUE) {
-			continue;
-		}
-		if (bv == z3::L_FALSE) {
-			res.status = CHECK_PROVED;
-			res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
-			return res;
-		}
-		final_asserts.push_back(sa);
-	}
-
-	smt_z3_impl::AstTheoryProfile prof;
-	z3::Sort bool_s = z3api.mk_bool_sort(enc.ctx);
-	z3::Sort bv1_s = z3api.mk_bv_sort(enc.ctx, 1);
-	z3::Sort arr_s = z3api.mk_array_sort(enc.ctx, bv1_s, bv1_s);
-	z3::Ast probe = z3api.mk_fresh_const(enc.ctx, "__logic_probe", bool_s);
-	prof.bool_sk = z3api.get_sort_kind(enc.ctx, bool_s);
-	prof.bv_sk = z3api.get_sort_kind(enc.ctx, bv1_s);
-	prof.arr_sk = z3api.get_sort_kind(enc.ctx, arr_s);
-	prof.app_ak = z3api.get_ast_kind(enc.ctx, probe);
-	prof.uninterp_dk = z3api.get_decl_kind(enc.ctx, z3api.get_app_decl(enc.ctx, z3api.to_app(enc.ctx, probe)));
-
-	for (size_t i = 0; i < final_asserts.size(); i++) {
-		smt_z3_impl::classify_ast_rec(z3api, enc.ctx, final_asserts[i], &prof);
-	}
-
-	if (!prof.has_quant && !prof.has_non_bv && !prof.has_uf && z3api.mk_solver_for_logic) {
-		const char *logic_name = prof.has_array ? "QF_ABV" : "QF_BV";
-		enc.solver = z3api.mk_solver_for_logic(enc.ctx, enc.mk_sym(logic_name));
-	}
-	if (!enc.solver) {
-		enc.solver = z3api.mk_solver(enc.ctx);
-	}
-	if (!enc.solver) {
-		res.status = CHECK_ERROR;
-		res.message = "Z3_mk_solver returned null";
-		res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
-		return res;
-	}
-	z3api.solver_inc_ref(enc.ctx, enc.solver);
-
-	if (opts.timeout_ms > 0) {
-		enc.params = z3api.mk_params(enc.ctx);
-		if (enc.params) {
-			z3api.params_inc_ref(enc.ctx, enc.params);
-			z3api.params_set_uint(enc.ctx, enc.params, z3api.mk_string_symbol(enc.ctx, "timeout"), opts.timeout_ms);
-			if (enc.has_shifted_quant && prof.has_quant) {
-				z3api.params_set_uint(enc.ctx, enc.params, z3api.mk_string_symbol(enc.ctx, "smt.qi.max_instances"), 500);
-			}
-			z3api.solver_set_params(enc.ctx, enc.solver, enc.params);
-		}
-	} else if (enc.has_shifted_quant && prof.has_quant) {
-		enc.params = z3api.mk_params(enc.ctx);
-		if (enc.params) {
-			z3api.params_inc_ref(enc.ctx, enc.params);
-			z3api.params_set_uint(enc.ctx, enc.params, z3api.mk_string_symbol(enc.ctx, "smt.qi.max_instances"), 500);
-			z3api.solver_set_params(enc.ctx, enc.solver, enc.params);
-		}
-	}
-
-	for (size_t i = 0; i < final_asserts.size(); i++) {
-		z3api.solver_assert(enc.ctx, enc.solver, final_asserts[i]);
-	}
-
-	if (enc.check_z3_err()) {
-		res.status = CHECK_ERROR;
-		res.message = enc.error_msg;
-		res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
-		return res;
-	}
-
-	if (!opts.dump_smt_dir.empty()) {
-		const char *s = z3api.solver_to_string(enc.ctx, enc.solver);
-		if (s) {
-			std::string content(s);
-			content += "\n(check-sat)\n";
-			std::string path = opts.dump_smt_dir + "/" +
-				smt_z3_impl::sanitize_filename(vc.obligation.proc_name) + "_" +
-				std::to_string(dump_index) + ".smt2";
-			std::string dump_err;
-			if (!smt_z3_impl::write_text_file(path, content, &dump_err)) {
-				res.status = CHECK_ERROR;
-				res.message = dump_err;
-				res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
-				return res;
-			}
-		}
-	}
-
-	int status = z3api.solver_check(enc.ctx, enc.solver);
-	if (enc.check_z3_err()) {
-		res.status = CHECK_ERROR;
-		res.message = enc.error_msg;
-		res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
-		return res;
-	}
-
-	if (status == z3::L_UNDEF && prof.has_quant && z3api.params_set_bool) {
-		z3::Params mbqi_p = z3api.mk_params(enc.ctx);
-		if (mbqi_p) {
-			z3api.params_inc_ref(enc.ctx, mbqi_p);
-			if (opts.timeout_ms > 0) {
-				z3api.params_set_uint(enc.ctx, mbqi_p, z3api.mk_string_symbol(enc.ctx, "timeout"), opts.timeout_ms);
-			}
-			z3api.params_set_bool(enc.ctx, mbqi_p, z3api.mk_string_symbol(enc.ctx, "smt.ematching"), false);
-			z3api.solver_set_params(enc.ctx, enc.solver, mbqi_p);
-			z3api.params_dec_ref(enc.ctx, mbqi_p);
-			status = z3api.solver_check(enc.ctx, enc.solver);
-			if (enc.check_z3_err()) {
-				res.status = CHECK_ERROR;
-				res.message = enc.error_msg;
-				res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
-				return res;
-			}
-		}
-	}
-
-	if (status == z3::L_FALSE) {
-		res.status = CHECK_PROVED;
-	} else if (status == z3::L_TRUE) {
-		res.status = CHECK_REFUTED;
-		z3::Model model = z3api.solver_get_model(enc.ctx, enc.solver);
-		if (model) {
-			z3api.model_inc_ref(enc.ctx, model);
-			enc.extract_counterexample(model, vc, &res.model);
-			z3api.model_dec_ref(enc.ctx, model);
-		}
-		if (enc.check_z3_err()) {
-			res.message = enc.error_msg;
-		}
-	} else {
-		res.status = CHECK_UNKNOWN;
-		const char *reason = z3api.solver_get_reason_unknown(enc.ctx, enc.solver);
-		res.message = reason ? reason : "solver returned unknown";
-	}
-
-	res.elapsed_ms = smt_z3_impl::elapsed_ms_since(t0);
+	res.status = CHECK_ERROR;
+	res.message = "smt_check_func_vcs returned empty result";
 	return res;
 }
 

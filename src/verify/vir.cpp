@@ -400,7 +400,7 @@ struct DepCollector {
 			spec_callees.insert(name);
 		}
 		const Func *f = prog.find_func(name);
-		if (f && (f->kind == FN_SPEC || (via_spec_call && f->spec_body)) && expanded_specs.insert(name).second) {
+		if (f && f->spec_body && (f->is_pure || via_spec_call) && expanded_specs.insert(name).second) {
 			for (size_t i = 0; i < f->params.size(); i++) {
 				visit_type(f->params[i].type);
 				visit_expr(f->params[i].refinement);
@@ -529,7 +529,6 @@ const char *obligation_kind_name(ObligationKind k) {
 	case OB_ENUM_VALID:    return "enum-validity";
 	case OB_ASSERT:        return "assert";
 	case OB_ALIASING:      return "aliasing";
-	case OB_MODEL_CHECK:   return "model-check";
 	}
 	return "unknown";
 }
@@ -774,9 +773,7 @@ std::string expr_to_string(const ExprPtr &e) {
 std::string hash_func_contract(const Func &fn) {
 	std::string buf;
 	buf.reserve(512);
-	buf.append("CONTRACT_V1|");
-	vir_impl::append_u64(&buf, (uint64_t)fn.kind);
-	buf.push_back('|');
+	buf.append("CONTRACT_V2|");
 	vir_impl::append_str(&buf, fn.name);
 	vir_impl::append_str(&buf, fn.qualified_name);
 
@@ -833,18 +830,11 @@ std::string hash_func_contract(const Func &fn) {
 	vir_impl::append_bool(&buf, fn.is_no_overflow);
 	vir_impl::append_bool(&buf, fn.is_trusted);
 	vir_impl::append_bool(&buf, fn.is_pure);
-	buf.append(")MCFG(");
-	vir_impl::append_bool(&buf, fn.model_cfg.is_bmc);
-	vir_impl::append_u64(&buf, (uint64_t)fn.model_cfg.max_depth);
-	buf.push_back(',');
-	vir_impl::append_u64(&buf, (uint64_t)fn.model_cfg.max_states);
-	buf.push_back(',');
-	vir_impl::append_u64(&buf, (uint64_t)fn.model_cfg.unwind);
-	buf.push_back(',');
-	vir_impl::append_bool(&buf, fn.model_cfg.check_oom);
+	vir_impl::append_bool(&buf, fn.is_ghost);
+	vir_impl::append_bool(&buf, fn.check_oom);
 	buf.push_back(')');
 
-	if (fn.kind == FN_SPEC) {
+	if (fn.is_pure_ghost_spec()) {
 		buf.append("SPEC_BODY(");
 		vir_impl::canon_expr(fn.spec_body, &buf);
 		buf.push_back(')');
@@ -856,7 +846,7 @@ std::string hash_func_contract(const Func &fn) {
 std::string hash_func_body(const Program &prog, const Func &fn) {
 	std::string buf;
 	buf.reserve(1024);
-	buf.append("BODY_V1|");
+	buf.append("BODY_V2|");
 	vir_impl::append_bool(&buf, fn.has_body);
 	vir_impl::canon_stmt(fn.body, &buf);
 	buf.append("|SPEC|");
@@ -931,7 +921,7 @@ std::string hash_func_body(const Program &prog, const Func &fn) {
 		const Func *callee = prog.find_func(callee_names[i]);
 		if (callee) {
 			vir_impl::append_str(&buf, hash_func_contract(*callee));
-			if (deps.spec_callees.count(callee_names[i]) > 0 && callee->spec_body && callee->kind != FN_SPEC) {
+			if (deps.spec_callees.count(callee_names[i]) > 0 && callee->spec_body && !callee->is_pure_ghost_spec()) {
 				buf.append("PURE_SPEC(");
 				vir_impl::canon_expr(callee->spec_body, &buf);
 				buf.push_back(')');

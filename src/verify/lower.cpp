@@ -682,8 +682,6 @@ struct FuncCtx {
 	Func *   fn;
 	::Entity *proc_entity;
 	bool     is_wrapping;
-	bool     is_spec;
-	bool     is_model;
 	bool     in_contract;
 	std::unordered_map<std::string, Type>         local_vars;
 	std::unordered_map<std::string, ::Type *>     local_odin_types;
@@ -699,7 +697,7 @@ struct FuncCtx {
 
 	FuncCtx()
 		: fn(nullptr), proc_entity(nullptr), is_wrapping(false),
-		  is_spec(false), is_model(false), in_contract(false),
+		  in_contract(false),
 		  emitted_branch_flag(false), in_defer(false) {}
 };
 
@@ -738,13 +736,15 @@ struct Lowerer {
 	std::vector<::Entity *>                     verified_procs;
 	std::unordered_set<::Entity *>              deferred_ext_set;
 	std::vector<::Entity *>                     deferred_ext_procs;
+	size_t                                      deferred_ext_flushed;
+	std::unordered_map<size_t, ::Entity *>      func_idx_to_entity;
 
 	uint32_t tmp_counter;
 	uint32_t anon_counter;
 	bool     suppress_errors;
 
 	Lowerer(::Checker *c, ::VerifyState *v, Program *p, std::vector<std::string> *e)
-		: checker(c), vs(v), prog(p), errors(e), tmp_counter(0), anon_counter(0), suppress_errors(false) {}
+		: checker(c), vs(v), prog(p), errors(e), deferred_ext_flushed(0), tmp_counter(0), anon_counter(0), suppress_errors(false) {}
 
 	void report_error(const SourcePos &pos, const std::string &msg) {
 		if (suppress_errors || errors == nullptr) return;
@@ -763,19 +763,23 @@ struct Lowerer {
 		return std::string(buf);
 	}
 
+	static uint64_t fnv1a_64(const std::string &s) {
+		uint64_t h = 14695981039346656037ULL;
+		for (size_t i = 0; i < s.size(); i++) {
+			h ^= (uint64_t)(unsigned char)s[i];
+			h *= 1099511628211ULL;
+		}
+		return h == 0 ? 1ULL : h;
+	}
+
 	std::string alloc_unique_name(const std::string &base, const std::string &pkg_name, std::unordered_set<std::string> *used) {
 		std::string cand = base.empty() ? ("__anon_" + std::to_string(anon_counter++)) : base;
+		if (!pkg_name.empty()) {
+			cand = pkg_name + "." + cand;
+		}
 		if (used->count(cand) == 0) {
 			used->insert(cand);
 			return cand;
-		}
-		if (!pkg_name.empty()) {
-			std::string qual = pkg_name + "." + cand;
-			if (used->count(qual) == 0) {
-				used->insert(qual);
-				return qual;
-			}
-			cand = qual;
 		}
 		for (uint32_t i = 1; ; i++) {
 			std::string numbered = cand + "_" + std::to_string(i);
@@ -793,12 +797,28 @@ struct Lowerer {
 		return std::string();
 	}
 
+	std::string type_hash_suffix(::Type *t) {
+		if (t == nullptr) return std::string();
+		::gbString ts = ::type_to_string(t);
+		uint64_t h = fnv1a_64(std::string(ts, (size_t)::gb_string_length(ts)));
+		::gb_string_free(ts);
+		char hbuf[24];
+		snprintf(hbuf, sizeof(hbuf), "_%016llx", (unsigned long long)h);
+		return std::string(hbuf);
+	}
+
 	std::string get_or_assign_proc_name(::Entity *e) {
 		std::unordered_map<::Entity *, std::string>::const_iterator it = proc_names.find(e);
 		if (it != proc_names.end()) {
 			return it->second;
 		}
 		std::string base = e != nullptr ? odin_str(e->token.string) : std::string();
+		if (e != nullptr && e->type != nullptr) {
+			::Type *pt = ::base_type(e->type);
+			if (pt != nullptr && pt->kind == ::Type_Proc && pt->Proc.is_poly_specialized) {
+				base += type_hash_suffix(e->type);
+			}
+		}
 		std::string pkg = get_entity_pkg_name(e);
 		std::string name = alloc_unique_name(base, pkg, &used_func_names);
 		proc_names[e] = name;
@@ -1092,6 +1112,9 @@ struct Lowerer {
 			base_name = odin_str(named_t->Named.name);
 			pkg_name = get_entity_pkg_name(named_t->Named.type_name);
 		}
+		if (struct_t != nullptr && struct_t->Struct.is_poly_specialized) {
+			base_name += type_hash_suffix(named_t != nullptr ? named_t : struct_t);
+		}
 		std::string sname = alloc_unique_name(base_name, pkg_name, &used_struct_names);
 		Type vir_t = Type::make_struct(sname);
 		type_cache[key] = vir_t;
@@ -1268,6 +1291,9 @@ struct Lowerer {
 		if (named_t != nullptr && named_t->kind == ::Type_Named) {
 			base_name = odin_str(named_t->Named.name);
 			pkg_name = get_entity_pkg_name(named_t->Named.type_name);
+		}
+		if (union_t != nullptr && union_t->Union.is_poly_specialized) {
+			base_name += type_hash_suffix(named_t != nullptr ? named_t : union_t);
 		}
 		std::string uname = alloc_unique_name(base_name, pkg_name, &used_union_names);
 		Type vir_t = Type::make_union(uname);
@@ -1919,8 +1945,15 @@ struct Lowerer {
 			e->type = Type::make_float(fw);
 			return e;
 		}
-		case ::ExactValue_Typeid:
-			return make_bv(0, (uint64_t)(uintptr_t)val.value_typeid, target_ptr_bits(), false, pos);
+		case ::ExactValue_Typeid: {
+			uint64_t tag = 1;
+			if (val.value_typeid != nullptr) {
+				::gbString ts = ::type_to_string(val.value_typeid);
+				tag = fnv1a_64(std::string(ts));
+				::gb_string_free(ts);
+			}
+			return make_bv(0, tag, target_ptr_bits(), false, pos);
+		}
 		case ::ExactValue_Pointer:
 			return make_bv(0, (uint64_t)val.value_pointer, target_ptr_bits(), false, pos);
 		case ::ExactValue_Compound:
@@ -2138,8 +2171,9 @@ struct Lowerer {
 			return a;
 		}
 		case ::Ast_ProcLit: {
-			uint64_t tag = (uint64_t)(uintptr_t)node;
-			if (tag == 0) tag = 1;
+			char lbuf[64];
+			snprintf(lbuf, sizeof(lbuf), ":%d:%d", pos.line, pos.col);
+			uint64_t tag = fnv1a_64("proclit:" + pos.file + std::string(lbuf));
 			return make_bv(0, tag, target_ptr_bits(), false, pos);
 		}
 		case ::Ast_OrReturnExpr:
@@ -3155,7 +3189,7 @@ struct Lowerer {
 				};
 
 				bool wants_err = (ret_targets.size() >= 2 && !ret_targets[1].empty());
-				bool do_oom = (ctx->fn != nullptr && ctx->fn->model_cfg.check_oom) || wants_err;
+				bool do_oom = (ctx->fn != nullptr && ctx->fn->check_oom) || wants_err;
 				if (stmts != nullptr) {
 					if (do_oom) {
 						std::vector<StmtPtr> ok_b;
@@ -3227,7 +3261,7 @@ struct Lowerer {
 			}
 
 			bool wants_err = (ret_targets.size() >= 2 && !ret_targets[1].empty());
-			bool do_oom = (ctx->fn != nullptr && ctx->fn->model_cfg.check_oom) || wants_err;
+			bool do_oom = (ctx->fn != nullptr && ctx->fn->check_oom) || wants_err;
 
 			if (do_oom && stmts != nullptr) {
 				std::vector<StmtPtr> ok_b;
@@ -3299,7 +3333,7 @@ struct Lowerer {
 			ExprPtr resized = make_slice_sub(dyn_e, make_bv(0, 0, 64, true, pos), new_len, udyn, pos);
 
 			bool wants_err = (ret_targets.size() >= 1 && !ret_targets[0].empty());
-			bool do_oom = (ctx->fn != nullptr && ctx->fn->model_cfg.check_oom) || wants_err;
+			bool do_oom = (ctx->fn != nullptr && ctx->fn->check_oom) || wants_err;
 			Type err_t = Type::make_bv(8, false);
 			::Type *call_ot = ::type_of_expr(call_node);
 			if (call_ot != nullptr && call_ot->kind != ::Type_Invalid) {
@@ -3435,7 +3469,7 @@ struct Lowerer {
 					std::string mk_var = (ret_targets.size() >= 1 && !ret_targets[0].empty()) ? ret_targets[0] : fresh_tmp("make");
 					if (ctx->local_vars.count(mk_var) == 0) ctx->local_vars[mk_var] = st;
 					bool wants_err = (ret_targets.size() >= 2 && !ret_targets[1].empty());
-					bool do_oom = (ctx->fn != nullptr && ctx->fn->model_cfg.check_oom) || wants_err;
+					bool do_oom = (ctx->fn != nullptr && ctx->fn->check_oom) || wants_err;
 					Type err_t = Type::make_bv(8, false);
 					if (call_ot != nullptr && call_ot->kind == ::Type_Tuple && call_ot->Tuple.variables.count >= 2) {
 						err_t = lower_type(call_ot->Tuple.variables[1]->type, pos);
@@ -3929,7 +3963,7 @@ struct Lowerer {
 				err_t = lower_type(call_ot->Tuple.variables[1]->type, pos);
 			}
 			bool wants_err = (ret_targets.size() >= 2 && !ret_targets[1].empty());
-			bool do_oom = (ctx->fn != nullptr && ctx->fn->model_cfg.check_oom) || wants_err;
+			bool do_oom = (ctx->fn != nullptr && ctx->fn->check_oom) || wants_err;
 			std::string rv = fresh_tmp("sclone");
 			ctx->local_vars[rv] = slice_t;
 			if (do_oom) {
@@ -4449,13 +4483,9 @@ struct Lowerer {
 
 	bool is_pure_or_spec_callee(::Entity *callee) {
 		if (callee == nullptr || callee->kind != ::Entity_Procedure) return false;
-		if (::verify_is_spec_proc(callee) || ::verify_get_entity_proc_kind(callee) == ::VerifyProc_Spec) {
-			return true;
-		}
 		::VerifyClauseList *cl = ::verify_get_entity_clauses(callee);
 		if (cl != nullptr && cl->is_pure) return true;
 		if (callee->decl_info != nullptr && callee->decl_info->proc_lit != nullptr) {
-			if (::verify_get_ast_proc_kind(callee->decl_info->proc_lit) == ::VerifyProc_Spec) return true;
 			::VerifyClauseList *acl = ::verify_get_ast_clauses(callee->decl_info->proc_lit);
 			if (acl != nullptr && acl->is_pure) return true;
 		}
@@ -4916,7 +4946,7 @@ struct Lowerer {
 			? lower_type(res_ot, pos)
 			: (expected_t ? *expected_t : Type::make_unit());
 
-		bool is_spec_callee = (::verify_is_spec_proc(callee) || ::verify_get_entity_proc_kind(callee) == ::VerifyProc_Spec);
+		bool is_spec_callee = (::verify_is_ghost_entity(callee) && is_pure_or_spec_callee(callee));
 		if (is_spec_callee || (ctx->in_contract && is_pure_or_spec_callee(callee))) {
 			::Type *pt = callee->type != nullptr ? ::base_type(callee->type) : nullptr;
 			size_t nparams = (pt != nullptr && pt->kind == ::Type_Proc && pt->Proc.params != nullptr)
@@ -6444,20 +6474,30 @@ struct Lowerer {
 					} else {
 						havoc_preserving_ptr_nil(ctx, backing, stmts, pos);
 					}
+					std::vector<std::string> aliased_views;
 					for (std::unordered_map<std::string, std::string>::const_iterator oit = ctx->raw_slice_views.begin();
 					     oit != ctx->raw_slice_views.end(); ++oit) {
 						if (oit->second == backing && oit->first != root_var) {
-							havoc_preserving_ptr_nil(ctx, oit->first, stmts, pos);
+							aliased_views.push_back(oit->first);
 						}
+					}
+					std::sort(aliased_views.begin(), aliased_views.end());
+					for (size_t vi = 0; vi < aliased_views.size(); vi++) {
+						havoc_preserving_ptr_nil(ctx, aliased_views[vi], stmts, pos);
 					}
 				}
 			}
 		} else {
+			std::vector<std::string> aliased_views;
 			for (std::unordered_map<std::string, std::string>::const_iterator oit = ctx->raw_slice_views.begin();
 			     oit != ctx->raw_slice_views.end(); ++oit) {
 				if (oit->second == root_var && oit->first != root_var) {
-					havoc_preserving_ptr_nil(ctx, oit->first, stmts, pos);
+					aliased_views.push_back(oit->first);
 				}
+			}
+			std::sort(aliased_views.begin(), aliased_views.end());
+			for (size_t vi = 0; vi < aliased_views.size(); vi++) {
+				havoc_preserving_ptr_nil(ctx, aliased_views[vi], stmts, pos);
 			}
 		}
 	}
@@ -8613,7 +8653,7 @@ struct Lowerer {
 		return fallback;
 	}
 
-	size_t lower_func_signature(::Entity *e, bool is_external_stub) {
+	size_t lower_func_signature(::Entity *e, bool is_external_stub, bool is_target = false) {
 		std::string fname = get_or_assign_proc_name(e);
 		std::unordered_map<std::string, size_t>::const_iterator existing = prog->func_index.find(fname);
 		if (existing != prog->func_index.end()) {
@@ -8625,19 +8665,10 @@ struct Lowerer {
 		fn.name = fname;
 		fn.qualified_name = get_qualified_proc_name(e, fname);
 		fn.pos = pos;
+		fn.is_target = is_target && !is_external_stub;
+		fn.is_strict = (e->file != nullptr && ::verify_file_strict(e->file));
 
 		::Ast *proc_lit = (e->decl_info != nullptr) ? e->decl_info->proc_lit : nullptr;
-		::VerifyProcKind vpk = ::verify_get_entity_proc_kind(e);
-		if (vpk == ::VerifyProc_None && proc_lit != nullptr) {
-			vpk = ::verify_get_ast_proc_kind(proc_lit);
-		}
-		switch (vpk) {
-		case ::VerifyProc_Spec:  fn.kind = FN_SPEC; break;
-		case ::VerifyProc_Proof: fn.kind = FN_PROOF; break;
-		case ::VerifyProc_Model: fn.kind = FN_MODEL; break;
-		case ::VerifyProc_None:  fn.kind = FN_PROC; break;
-		}
-
 		::VerifyClauseList *cl = ::verify_get_entity_clauses(e);
 		if (cl == nullptr && proc_lit != nullptr) {
 			cl = ::verify_get_ast_clauses(proc_lit);
@@ -8647,11 +8678,11 @@ struct Lowerer {
 			fn.is_no_overflow = cl->is_no_overflow;
 			fn.is_trusted = cl->is_trusted;
 			fn.is_pure = cl->is_pure;
-			fn.model_cfg.is_bmc = cl->is_bmc;
-			fn.model_cfg.check_oom = cl->is_oom;
-			if (cl->has_depth) fn.model_cfg.max_depth = eval_const_u32(cl->depth_expr, fn.model_cfg.max_depth);
-			if (cl->has_states) fn.model_cfg.max_states = eval_const_u32(cl->states_expr, fn.model_cfg.max_states);
-			if (cl->has_unwind) fn.model_cfg.unwind = eval_const_u32(cl->unwind_expr, fn.model_cfg.unwind);
+			fn.is_ghost = cl->is_ghost;
+			fn.check_oom = cl->is_oom;
+		}
+		if (::verify_is_ghost_entity(e) || (proc_lit != nullptr && ::verify_is_ghost_ast(proc_lit))) {
+			fn.is_ghost = true;
 		}
 		if (is_external_stub) {
 			fn.is_trusted = true;
@@ -8769,8 +8800,6 @@ struct Lowerer {
 		ctx.fn = &prog->funcs[fn_idx];
 		ctx.proc_entity = e;
 		ctx.is_wrapping = ctx.fn->is_wrapping;
-		ctx.is_spec = (ctx.fn->kind == FN_SPEC);
-		ctx.is_model = (ctx.fn->kind == FN_MODEL);
 
 		::Type *pt = e->type != nullptr ? ::base_type(e->type) : nullptr;
 		for (size_t i = 0; i < ctx.fn->params.size(); i++) {
@@ -8842,9 +8871,9 @@ struct Lowerer {
 		::Ast *body = proc_lit->ProcLit.body;
 		SourcePos bpos = make_ast_pos(body);
 
-		if (ctx.fn->kind == FN_SPEC) {
+		if (ctx.fn->is_pure_ghost_spec()) {
 			if (ctx.fn->returns.size() != 1) {
-				report_error(ctx.fn->pos, "spec procedure '" + ctx.fn->name + "' must have exactly 1 return value");
+				report_error(ctx.fn->pos, "#ghost #pure procedure '" + ctx.fn->name + "' must have exactly 1 return value");
 				return;
 			}
 			ctx.in_contract = true;
@@ -8882,6 +8911,56 @@ struct Lowerer {
 			}
 		}
 
+		if (!ctx.fn->is_target) {
+			return;
+		}
+		func_idx_to_entity[fn_idx] = e;
+	}
+
+	bool lower_body_for_func(size_t fn_idx) {
+		std::unordered_map<size_t, ::Entity *>::const_iterator eit = func_idx_to_entity.find(fn_idx);
+		if (eit == func_idx_to_entity.end() || eit->second == nullptr) {
+			return true;
+		}
+		::Entity *e = eit->second;
+		::Ast *proc_lit = (e->decl_info != nullptr) ? e->decl_info->proc_lit : nullptr;
+		if (fn_idx >= prog->funcs.size()) return true;
+		Func &fn = prog->funcs[fn_idx];
+		if (!fn.is_target || fn.is_trusted || fn.is_pure_ghost_spec() || !fn.has_body ||
+		    proc_lit == nullptr || proc_lit->kind != ::Ast_ProcLit || proc_lit->ProcLit.body == nullptr) {
+			return true;
+		}
+
+		FuncCtx ctx;
+		ctx.fn = &prog->funcs[fn_idx];
+		ctx.proc_entity = e;
+		ctx.is_wrapping = ctx.fn->is_wrapping;
+
+		::Type *pt = e->type != nullptr ? ::base_type(e->type) : nullptr;
+		for (size_t i = 0; i < ctx.fn->params.size(); i++) {
+			const Param &p = ctx.fn->params[i];
+			ctx.local_vars[p.name] = p.type;
+			if (p.is_mut_ref) ctx.pointer_vars.insert(p.name);
+			if (p.refinement) ctx.local_refinements[p.name] = p.refinement;
+			if (pt != nullptr && pt->kind == ::Type_Proc && pt->Proc.params != nullptr &&
+			    (isize)i < pt->Proc.params->Tuple.variables.count) {
+				ctx.local_odin_types[p.name] = pt->Proc.params->Tuple.variables[(isize)i]->type;
+			}
+		}
+		for (size_t i = 0; i < ctx.fn->returns.size(); i++) {
+			const Param &r = ctx.fn->returns[i];
+			ctx.local_vars[r.name] = r.type;
+			if (r.refinement) ctx.local_refinements[r.name] = r.refinement;
+			if (pt != nullptr && pt->kind == ::Type_Proc && pt->Proc.results != nullptr &&
+			    (isize)i < pt->Proc.results->Tuple.variables.count) {
+				ctx.local_odin_types[r.name] = pt->Proc.results->Tuple.variables[(isize)i]->type;
+			}
+		}
+
+		::Ast *body = proc_lit->ProcLit.body;
+		SourcePos bpos = make_ast_pos(body);
+		tmp_counter = 0;
+		anon_counter = 0;
 		std::vector<StmtPtr> body_stmts;
 		if (pt != nullptr && pt->kind == ::Type_Proc && pt->Proc.has_named_results) {
 			for (size_t i = 0; i < ctx.fn->returns.size(); i++) {
@@ -8891,9 +8970,17 @@ struct Lowerer {
 		}
 		lower_stmt(&ctx, body, &body_stmts);
 		prog->funcs[fn_idx].body = make_seq_stmt(body_stmts, bpos);
+		return errors == nullptr || errors->empty();
 	}
 
-	bool run() {
+	void flush_deferred_ext() {
+		while (deferred_ext_flushed < deferred_ext_procs.size()) {
+			::Entity *ext_e = deferred_ext_procs[deferred_ext_flushed++];
+			(void)lower_func_signature(ext_e, true, false);
+		}
+	}
+
+	bool run_headers() {
 		if (checker == nullptr || prog == nullptr) {
 			return false;
 		}
@@ -8937,6 +9024,38 @@ struct Lowerer {
 			}
 		}
 
+		auto entity_pos_less = [](::Entity *a, ::Entity *b) -> bool {
+			::TokenPos pa = a->token.pos;
+			::TokenPos pb = b->token.pos;
+			if (pa.file_id != pb.file_id) {
+				::String fa = ::get_file_path_string(pa.file_id);
+				::String fb = ::get_file_path_string(pb.file_id);
+				isize min_len = fa.len < fb.len ? fa.len : fb.len;
+				int cmp = min_len > 0 ? memcmp(fa.text, fb.text, (size_t)min_len) : 0;
+				if (cmp != 0) return cmp < 0;
+				return fa.len < fb.len;
+			}
+			if (pa.line != pb.line) return pa.line < pb.line;
+			if (pa.column != pb.column) return pa.column < pb.column;
+			::String na = a->token.string;
+			::String nb = b->token.string;
+			isize min_len = na.len < nb.len ? na.len : nb.len;
+			int cmp = min_len > 0 ? memcmp(na.text, nb.text, (size_t)min_len) : 0;
+			if (cmp != 0) return cmp < 0;
+			if (na.len != nb.len) return na.len < nb.len;
+			if (a->type != nullptr && b->type != nullptr && a->type != b->type) {
+				::gbString sa = ::type_to_string(a->type);
+				::gbString sb = ::type_to_string(b->type);
+				int tcmp = strcmp(sa, sb);
+				::gb_string_free(sa);
+				::gb_string_free(sb);
+				if (tcmp != 0) return tcmp < 0;
+			}
+			return false;
+		};
+		std::sort(verified_types.begin(), verified_types.end(), entity_pos_less);
+		std::sort(verified_procs.begin(), verified_procs.end(), entity_pos_less);
+
 		for (size_t i = 0; i < verified_types.size(); i++) {
 			::Entity *te = verified_types[i];
 			if (te->type == nullptr) continue;
@@ -8948,28 +9067,70 @@ struct Lowerer {
 			}
 		}
 
+		auto is_target_pkg = [](::AstPackage *pkg) -> bool {
+			if (pkg == nullptr) return false;
+			if (global_verify_config.transitive) return true;
+			return pkg->kind == ::Package_Init || pkg->is_extra;
+		};
+
 		for (size_t i = 0; i < verified_procs.size(); i++) {
-			(void)lower_func_signature(verified_procs[i], false);
+			bool target = is_target_pkg(verified_procs[i]->pkg);
+			(void)lower_func_signature(verified_procs[i], false, target);
 		}
 
 		for (size_t i = 0; i < verified_procs.size(); i++) {
 			lower_func_clauses_and_body(verified_procs[i]);
 		}
 
-		for (size_t i = 0; i < deferred_ext_procs.size(); i++) {
-			size_t idx = lower_func_signature(deferred_ext_procs[i], true);
-			(void)idx;
-		}
+		flush_deferred_ext();
+		return errors == nullptr || errors->empty();
+	}
 
+	bool run_all_bodies() {
+		for (size_t i = 0; i < prog->funcs.size(); i++) {
+			if (prog->funcs[i].is_target) {
+				if (!lower_body_for_func(i)) return false;
+			}
+		}
+		flush_deferred_ext();
 		return errors == nullptr || errors->empty();
 	}
 };
 
 } // namespace lower_impl
 
+LowerSession::~LowerSession() {
+	if (impl != nullptr) {
+		delete (lower_impl::Lowerer *)impl;
+		impl = nullptr;
+	}
+}
+
+bool lower_session_begin(LowerSession *sess, Checker *c, VerifyState *vs, Program *out, std::vector<std::string> *errors) {
+	if (sess == nullptr) return false;
+	if (sess->impl != nullptr) {
+		delete (lower_impl::Lowerer *)sess->impl;
+		sess->impl = nullptr;
+	}
+	lower_impl::Lowerer *l = new lower_impl::Lowerer(c, vs, out, errors);
+	sess->impl = l;
+	return l->run_headers();
+}
+
+bool lower_session_lower_body(LowerSession *sess, size_t func_idx) {
+	if (sess == nullptr || sess->impl == nullptr) return false;
+	return ((lower_impl::Lowerer *)sess->impl)->lower_body_for_func(func_idx);
+}
+
+void lower_session_flush_ext(LowerSession *sess) {
+	if (sess == nullptr || sess->impl == nullptr) return;
+	((lower_impl::Lowerer *)sess->impl)->flush_deferred_ext();
+}
+
 bool lower_program(Checker *c, VerifyState *vs, Program *out, std::vector<std::string> *errors) {
-	lower_impl::Lowerer lowerer(c, vs, out, errors);
-	return lowerer.run();
+	LowerSession sess;
+	if (!lower_session_begin(&sess, c, vs, out, errors)) return false;
+	return ((lower_impl::Lowerer *)sess.impl)->run_all_bodies();
 }
 
 } // namespace vir

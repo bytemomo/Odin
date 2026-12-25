@@ -397,7 +397,6 @@ enum ObligationKind {
 	OB_ENUM_VALID,
 	OB_ASSERT,
 	OB_ALIASING,
-	OB_MODEL_CHECK,
 };
 
 const char *obligation_kind_name(ObligationKind k);
@@ -499,24 +498,7 @@ struct UnionDef {
 	std::vector<Type>     variants;
 };
 
-enum FuncKind {
-	FN_PROC = 0,
-	FN_SPEC,
-	FN_PROOF,
-	FN_MODEL,
-};
-
-struct ModelConfig {
-	bool     is_bmc;
-	uint32_t max_depth;
-	uint32_t max_states;
-	uint32_t unwind;
-	bool     check_oom;
-	ModelConfig() : is_bmc(false), max_depth(32), max_states(100000), unwind(8), check_oom(false) {}
-};
-
 struct Func {
-	FuncKind                 kind;
 	std::string              name;
 	std::string              qualified_name;
 	SourcePos                pos;
@@ -532,12 +514,22 @@ struct Func {
 	bool                     is_no_overflow;
 	bool                     is_trusted;
 	bool                     is_pure;
+	bool                     is_ghost;
+	bool                     is_target;
+	bool                     is_strict;
+	bool                     check_oom;
 	bool                     has_body;
-	ModelConfig              model_cfg;
 	StmtPtr                  body;
 	ExprPtr                  spec_body;
 
-	Func() : kind(FN_PROC), is_wrapping(false), is_no_overflow(false), is_trusted(false), is_pure(false), has_body(false) {}
+	Func()
+		: is_wrapping(false), is_no_overflow(false), is_trusted(false),
+		  is_pure(false), is_ghost(false), is_target(false), is_strict(false),
+		  check_oom(false), has_body(false) {}
+
+	bool is_pure_ghost_spec() const {
+		return is_ghost && is_pure && postconditions.empty() && decreases.empty();
+	}
 };
 
 struct Program {

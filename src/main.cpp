@@ -601,6 +601,11 @@ enum BuildFlagKind {
 	BuildFlag_VerifyZ3,
 	BuildFlag_VerifyDumpSmt,
 	BuildFlag_VerifyTimeout,
+	BuildFlag_VerifyRlimit,
+	BuildFlag_VerifyThreads,
+	BuildFlag_VerifyMemMb,
+	BuildFlag_VerifyTransitive,
+	BuildFlag_VerifyTree,
 	BuildFlag_DebugContracts,
 
 #if defined(GB_SYSTEM_WINDOWS)
@@ -817,6 +822,11 @@ gb_internal bool parse_build_flags(Array<String> args) {
 	add_flag(&build_flags, BuildFlag_VerifyZ3,                str_lit("verify-z3"),                 BuildFlagParam_String,  Command__does_build | Command__does_check);
 	add_flag(&build_flags, BuildFlag_VerifyDumpSmt,           str_lit("verify-dump-smt"),           BuildFlagParam_String,  Command__does_build | Command__does_check);
 	add_flag(&build_flags, BuildFlag_VerifyTimeout,           str_lit("verify-timeout"),            BuildFlagParam_Integer, Command__does_build | Command__does_check);
+	add_flag(&build_flags, BuildFlag_VerifyRlimit,            str_lit("verify-rlimit"),             BuildFlagParam_Integer, Command__does_build | Command__does_check);
+	add_flag(&build_flags, BuildFlag_VerifyThreads,           str_lit("verify-threads"),            BuildFlagParam_Integer, Command__does_build | Command__does_check);
+	add_flag(&build_flags, BuildFlag_VerifyMemMb,             str_lit("verify-mem-mb"),             BuildFlagParam_Integer, Command__does_build | Command__does_check);
+	add_flag(&build_flags, BuildFlag_VerifyTransitive,        str_lit("verify-transitive"),         BuildFlagParam_None,    Command__does_build | Command__does_check);
+	add_flag(&build_flags, BuildFlag_VerifyTree,              str_lit("verify-tree"),               BuildFlagParam_None,    Command__does_build | Command__does_check);
 	add_flag(&build_flags, BuildFlag_DebugContracts,          str_lit("debug-contracts"),           BuildFlagParam_None,    Command__does_build | Command__does_check);
 
 
@@ -2076,6 +2086,45 @@ gb_internal bool parse_build_flags(Array<String> args) {
 							}
 							break;
 						}
+						case BuildFlag_VerifyRlimit: {
+							GB_ASSERT(value.kind == ExactValue_Integer);
+							i64 rl = big_int_to_i64(&value.value_integer);
+							if (rl <= 0) {
+								gb_printf_err("-verify-rlimit must be greater than 0\n");
+								bad_flags = true;
+							} else {
+								global_verify_config.rlimit = cast(u32)rl;
+							}
+							break;
+						}
+						case BuildFlag_VerifyThreads: {
+							GB_ASSERT(value.kind == ExactValue_Integer);
+							i64 th = big_int_to_i64(&value.value_integer);
+							if (th <= 0) {
+								gb_printf_err("-verify-threads must be greater than 0\n");
+								bad_flags = true;
+							} else {
+								global_verify_config.threads = cast(u32)th;
+							}
+							break;
+						}
+						case BuildFlag_VerifyMemMb: {
+							GB_ASSERT(value.kind == ExactValue_Integer);
+							i64 mb = big_int_to_i64(&value.value_integer);
+							if (mb <= 0) {
+								gb_printf_err("-verify-mem-mb must be greater than 0\n");
+								bad_flags = true;
+							} else {
+								global_verify_config.mem_mb = cast(u32)mb;
+							}
+							break;
+						}
+						case BuildFlag_VerifyTransitive:
+							global_verify_config.transitive = true;
+							break;
+						case BuildFlag_VerifyTree:
+							global_verify_config.tree_mode = true;
+							break;
 						case BuildFlag_DebugContracts:
 							global_verify_config.debug_contracts = true;
 							break;
@@ -4501,7 +4550,21 @@ int main(int arg_count, char const **arg_ptr) {
 		build_context.no_entry_point = true;
 		global_verify_config.enabled = true;
 		global_verify_config.subcommand_verify = true;
-		init_filename = args[2];
+		if (args[2] == "-verify-tree") {
+			if (args.count < 4) {
+				gb_printf_err("-verify-tree requires a directory argument\n");
+				return 1;
+			}
+			global_verify_config.tree_mode = true;
+			init_filename = args[3];
+			gb_memmove(args.data + 3, args.data + 4, (args.count - 4) * gb_size_of(*args.data));
+			args.count -= 1;
+		} else if (string_starts_with(args[2], str_lit("-verify-tree=")) || string_starts_with(args[2], str_lit("-verify-tree:"))) {
+			global_verify_config.tree_mode = true;
+			init_filename = substring(args[2], 13, args[2].len);
+		} else {
+			init_filename = args[2];
+		}
 	} else if (command == "strip-semicolon") {
 		if (args.count < 3) {
 			usage(args[0]);
@@ -4594,7 +4657,7 @@ int main(int arg_count, char const **arg_ptr) {
 		return 1;
 	}
 
-	if (build_context.command_kind == Command_doc || build_context.command_kind == Command_check) {
+	if (build_context.command_kind == Command_doc || build_context.command_kind == Command_check || build_context.command_kind == Command_verify) {
 		for (isize i = 3; i < args.count; i++) {
 			if (string_starts_with(args[i], str_lit("-"))) {
 				break;
@@ -4617,6 +4680,15 @@ int main(int arg_count, char const **arg_ptr) {
 
 	if (!parse_build_flags(args)) {
 		return 1;
+	}
+
+	if (build_context.command_kind == Command_verify && global_verify_config.tree_mode) {
+		if (!verify_discover_tree_packages(init_filename, &init_filename, &build_context.extra_packages)) {
+			return 1;
+		}
+	}
+	if (build_context.command_kind == Command_verify && build_context.extra_packages.count > 0) {
+		build_context.workspace = true;
 	}
 
 	if (build_context.export_semantics_format != SemanticsFormat_Invalid && build_context.export_semantics_file.len == 0) {

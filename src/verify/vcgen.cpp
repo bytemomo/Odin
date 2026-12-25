@@ -1126,7 +1126,7 @@ struct VcGenerator {
 			emit_vc(ob, goal, *st);
 		}
 
-		if (callee->kind == FN_SPEC && callee->spec_body && !s->call_rets.empty() && !s->call_rets[0].empty()) {
+		if (callee->is_pure_ghost_spec() && callee->spec_body && !s->call_rets.empty() && !s->call_rets[0].empty()) {
 			Type rt = !callee->returns.empty() ? callee->returns[0].type : callee->spec_body->type;
 			ExprPtr call_e = make_spec_call(s->callee, eval_args, rt, eff_pos);
 			ExprPtr ssa = make_fresh_var(s->call_rets[0], "s", rt, eff_pos);
@@ -1662,7 +1662,7 @@ void generate_vcs(
 	if (!out) {
 		return;
 	}
-	if (fn.kind == FN_SPEC || fn.kind == FN_MODEL || fn.is_trusted) {
+	if (fn.is_pure_ghost_spec() || fn.is_trusted || !fn.is_target) {
 		return;
 	}
 	vcgen_impl::VcGenerator gen(prog, fn, out);

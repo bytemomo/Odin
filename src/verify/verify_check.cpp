@@ -71,21 +71,12 @@ gb_internal bool verify_is_pure_callee(Entity *e) {
 	if (e->kind != Entity_Procedure) {
 		return false;
 	}
-	if (verify_is_spec_proc(e)) {
-		return true;
-	}
-	if (verify_get_entity_proc_kind(e) == VerifyProc_Spec) {
-		return true;
-	}
 	VerifyClauseList *cl = verify_get_entity_clauses(e);
 	if (cl != nullptr && cl->is_pure) {
 		return true;
 	}
 	if (e->decl_info != nullptr && e->decl_info->proc_lit != nullptr) {
 		Ast *pl = e->decl_info->proc_lit;
-		if (verify_get_ast_proc_kind(pl) == VerifyProc_Spec) {
-			return true;
-		}
 		VerifyClauseList *acl = verify_get_ast_clauses(pl);
 		if (acl != nullptr && acl->is_pure) {
 			return true;
@@ -177,7 +168,7 @@ gb_internal void verify_check_purity_expr(Ast *node) {
 			} else {
 				Entity *callee = entity_of_node(proc);
 				if (callee != nullptr && !verify_is_pure_callee(callee)) {
-					error(node, "Impure procedure '%.*s' cannot be called inside a verification clause; mark it 'spec' or add '[ #pure ]'", LIT(callee->token.string));
+					error(node, "Impure procedure '%.*s' cannot be called inside a verification clause; mark it '#pure' or '#ghost #pure'", LIT(callee->token.string));
 				}
 			}
 		}
@@ -514,26 +505,12 @@ gb_internal void verify_check_proc_decl_meta(CheckerContext *c, Entity *e, Ast *
 	if (e == nullptr || proc_lit == nullptr) {
 		return;
 	}
-	VerifyProcKind kind = verify_get_ast_proc_kind(proc_lit);
-	if (kind != VerifyProc_None) {
-		switch (kind) {
-		case VerifyProc_Spec:
-			e->flags.fetch_or(EntityFlag_VerifySpec, std::memory_order_relaxed);
-			break;
-		case VerifyProc_Proof:
-			e->flags.fetch_or(EntityFlag_VerifyProof, std::memory_order_relaxed);
-			break;
-		case VerifyProc_Model:
-			e->flags.fetch_or(EntityFlag_VerifyModel, std::memory_order_relaxed);
-			break;
-		case VerifyProc_None:
-			break;
-		}
-		verify_set_entity_proc_kind(e, kind);
-	}
 	VerifyClauseList *cl = verify_get_ast_clauses(proc_lit);
 	if (cl != nullptr) {
 		verify_set_entity_clauses(e, cl);
+	}
+	if (verify_is_ghost_ast(proc_lit) || (cl != nullptr && cl->is_ghost)) {
+		verify_set_entity_ghost(e);
 	}
 }
 
@@ -638,21 +615,12 @@ gb_internal void verify_check_proc_clauses(CheckerContext *c, Entity *e, Ast *pr
 				}
 				break;
 			}
-			case VerifyClause_Depth:
-				verify_check_int_clause_expr(&pre_ctx, item.expr, "#depth clause");
-				break;
-			case VerifyClause_States:
-				verify_check_int_clause_expr(&pre_ctx, item.expr, "#states clause");
-				break;
-			case VerifyClause_Unwind:
-				verify_check_int_clause_expr(&pre_ctx, item.expr, "#unwind clause");
-				break;
 			case VerifyClause_Refine:
 			case VerifyClause_NoOverflow:
 			case VerifyClause_Wrapping:
 			case VerifyClause_Trusted:
 			case VerifyClause_Pure:
-			case VerifyClause_Bmc:
+			case VerifyClause_Ghost:
 			case VerifyClause_Oom:
 				break;
 			}
@@ -670,9 +638,8 @@ gb_internal void verify_clone_poly_proc_meta(CheckerContext *c, Entity *base_ent
 	if (!verify_file_enabled(base_entity->file)) {
 		return;
 	}
-	VerifyProcKind kind = verify_get_entity_proc_kind(base_entity);
-	if (kind != VerifyProc_None) {
-		verify_set_ast_proc_kind(proc_lit, kind);
+	if (verify_is_ghost_entity(base_entity)) {
+		verify_set_ast_ghost(proc_lit);
 	}
 	verify_check_proc_decl_meta(c, spec_entity, proc_lit);
 	CheckerContext sctx = *c;
@@ -709,10 +676,6 @@ gb_internal void verify_check_for_clauses(CheckerContext *c, Ast *for_node) {
 			break;
 		case VerifyClause_NoOverflow:
 		case VerifyClause_Wrapping:
-		case VerifyClause_Unwind:
-			if (item.kind == VerifyClause_Unwind) {
-				verify_check_int_clause_expr(&lctx, item.expr, "loop #unwind clause");
-			}
 			break;
 		default:
 			error(item.token, "Clause '#%.*s' is not valid on a loop", LIT(item.token.string));
@@ -936,9 +899,6 @@ gb_internal bool verify_should_skip_codegen_ast(Ast *node) {
 	if (verify_is_ghost_ast(node)) {
 		return true;
 	}
-	if (verify_get_ast_proc_kind(node) != VerifyProc_None) {
-		return true;
-	}
 	VerifyExprNode *vn = verify_get_ast_expr(node);
 	if (vn != nullptr && (vn->kind == VerifyExpr_Assert || vn->kind == VerifyExpr_Assume || vn->kind == VerifyExpr_Ghost)) {
 		return true;
@@ -1059,9 +1019,11 @@ gb_internal void verify_walk_proc_body(Ast *node, bool check_ghost, bool check_p
 		if (check_ghost) {
 			Entity *e = entity_of_node(node);
 			if (e != nullptr && verify_is_ghost_entity(e)) {
-				error(node, "Ghost variable '%.*s' cannot be used in non-ghost runtime code", LIT(e->token.string));
-			} else if (e != nullptr && (verify_is_spec_proc(e) || verify_is_proof_proc(e) || verify_is_model_proc(e))) {
-				error(node, "Verification-only declaration '%.*s' cannot be referenced in non-ghost runtime code", LIT(e->token.string));
+				if (e->kind == Entity_Procedure) {
+					error(node, "Ghost procedure '%.*s' cannot be referenced in non-ghost runtime code", LIT(e->token.string));
+				} else {
+					error(node, "Ghost variable '%.*s' cannot be used in non-ghost runtime code", LIT(e->token.string));
+				}
 			}
 		}
 		break;
@@ -1201,8 +1163,8 @@ gb_internal void verify_walk_proc_body(Ast *node, bool check_ghost, bool check_p
 				}
 			} else {
 				Entity *callee = entity_of_node(proc);
-				if (check_ghost && callee != nullptr && (verify_is_spec_proc(callee) || verify_is_proof_proc(callee) || verify_is_model_proc(callee))) {
-					error(node, "Verification-only declaration '%.*s' cannot be called in non-ghost runtime code", LIT(callee->token.string));
+				if (check_ghost && callee != nullptr && verify_is_ghost_entity(callee)) {
+					error(node, "Ghost procedure '%.*s' cannot be called in non-ghost runtime code", LIT(callee->token.string));
 				}
 				if (check_pure && callee == nullptr) {
 					error(node, "Indirect procedure call cannot be used inside a '#pure' procedure");

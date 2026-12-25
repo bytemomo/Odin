@@ -60,21 +60,106 @@ for r in d["results"]:
 ' "$json_out" || fail "neg_bugs JSON validation failed: $json_out"
 pass "neg_bugs JSON schema & concrete models"
 
-# 6. Model checker tests (explicit-state + #bmc)
-mc_json="$("$ODIN_BIN" verify "$SCRIPT_DIR/models_test" -verify-z3="$Z3_LIB" -verify-no-cache -verify-format=json 2>&1 || true)"
-python3 -c '
-import json, sys
-d = json.loads(sys.argv[1])
-assert d["ok"] is False, d
-by_proc = {}
-for r in d["results"]:
-    by_proc.setdefault(r["proc"], []).append(r)
-assert all(r["status"] == "proved" for r in by_proc["mc_pass"]), by_proc["mc_pass"]
-assert any(r["status"] == "refuted" and len(r["trace"]) > 0 for r in by_proc["mc_fail"]), by_proc["mc_fail"]
-assert all(r["status"] == "proved" for r in by_proc["bmc_pass"]), by_proc["bmc_pass"]
-assert any(r["status"] == "refuted" and any(m["name"] == "a" and m["value"] == "7" for m in r["model"]) for r in by_proc["bmc_fail"]), by_proc["bmc_fail"]
-' "$mc_json" || fail "models_test validation failed: $mc_json"
-pass "models_test explicit-state & #bmc"
+# 6. Phase A: #ghost / #pure proc forms, erasure, non-interference, modular vs -verify-transitive, -verify-tree, rlimit cache
+cat > "$TMP_DIR/ghost_forms.odin" << 'EOF'
+#+verify
+package ghost_forms
+
+#ghost #pure
+is_pos :: proc(x: u64) -> bool {
+	return x > 0
+}
+
+#pure
+add_one :: proc(x: u64) -> (r: u64) where
+	#pre  x < max(u64),
+	#post r == x + 1
+{
+	return x + 1
+}
+
+#ghost
+lemma_pos :: proc(x: u64) where
+	#pre  x < max(u64),
+	#post is_pos(add_one(x))
+{}
+
+clause_ghost_lemma :: proc(x: u64) where
+	#ghost,
+	#post (x ~ x) == 0
+{}
+
+inline_ghost_spec :: #ghost #pure proc(a, b: u64) -> bool {
+	return a <= b
+}
+
+inline_ghost_lemma :: #ghost proc(x: u64) where
+	#pre  x < max(u64),
+	#post inline_ghost_spec(x, x + 1)
+{}
+
+main :: proc() {
+	if add_one(41) != 42 do panic("bad")
+}
+EOF
+gf_out="$("$ODIN_BIN" verify "$TMP_DIR/ghost_forms.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)" || fail "ghost_forms verify failed: $gf_out"
+echo "$gf_out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "ghost_forms bad summary: $gf_out"
+"$ODIN_BIN" build "$TMP_DIR/ghost_forms.odin" -file -verify -verify-z3="$Z3_LIB" -verify-no-cache -out:"$TMP_DIR/ghost_forms_bin" >/dev/null
+"$TMP_DIR/ghost_forms_bin"
+
+cat > "$TMP_DIR/reject_ghost_proc_call.odin" << 'EOF'
+#+verify
+package reject_ghost_proc_call
+helper_lemma :: #ghost proc(x: u64) where #post (x ~ x) == 0 {}
+main :: proc() {
+	helper_lemma(1)
+}
+EOF
+if gp_out="$("$ODIN_BIN" verify "$TMP_DIR/reject_ghost_proc_call.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "ghost proc call in runtime code unexpectedly succeeded: $gp_out"
+fi
+echo "$gp_out" | grep -q "Ghost procedure" || fail "ghost proc call wrong error: $gp_out"
+
+mkdir -p "$TMP_DIR/mod_tree/dep" "$TMP_DIR/mod_tree/app"
+cat > "$TMP_DIR/mod_tree/dep/dep.odin" << 'EOF'
+#+verify
+package dep
+dep_bad :: proc(x: u64) -> u64 where #post false {
+	return x
+}
+dep_ok :: proc(x: u64) -> (r: u64) where
+	#pure,
+	#pre  x < max(u64),
+	#post r == x + 1
+{
+	return x + 1
+}
+EOF
+cat > "$TMP_DIR/mod_tree/app/app.odin" << 'EOF'
+#+verify
+package app
+import "../dep"
+use_dep :: proc(x: u64) -> (r: u64) where
+	#pre  x < max(u64),
+	#post r == x + 1
+{
+	return dep.dep_ok(x)
+}
+EOF
+mod_out="$("$ODIN_BIN" verify "$TMP_DIR/mod_tree/app" -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)" || fail "modular verify unexpectedly failed on imported dep_bad: $mod_out"
+echo "$mod_out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "modular verify bad summary: $mod_out"
+if tr_out="$("$ODIN_BIN" verify "$TMP_DIR/mod_tree/app" -verify-transitive -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "-verify-transitive unexpectedly passed despite dep_bad: $tr_out"
+fi
+echo "$tr_out" | grep -q "dep_bad" || fail "-verify-transitive missing dep_bad failure: $tr_out"
+if tree_out="$("$ODIN_BIN" verify -verify-tree "$TMP_DIR/mod_tree" -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "-verify-tree unexpectedly passed despite dep_bad: $tree_out"
+fi
+echo "$tree_out" | grep -q "dep_bad" || fail "-verify-tree missing dep_bad failure: $tree_out"
+sed -i 's/#post false/#post true/' "$TMP_DIR/mod_tree/dep/dep.odin"
+tree_ok="$("$ODIN_BIN" verify -verify-tree "$TMP_DIR/mod_tree" -verify-z3="$Z3_LIB" -verify-no-cache -verify-threads=2 -verify-rlimit=2000000 -verify-mem-mb=256 2>&1)" || fail "-verify-tree pass failed: $tree_ok"
+echo "$tree_ok" | grep -q "0 failed, 0 unknown, 0 errors" || fail "-verify-tree pass bad summary: $tree_ok"
+pass "phaseA (#ghost/#pure proc forms, erasure, non-interference, modular default, -verify-transitive, -verify-tree)"
 
 # 7. Cache hit & contract-keyed invalidation tests
 CACHE_DIR="$TMP_DIR/vcache"
@@ -123,7 +208,14 @@ helper_res = [r for r in d["results"] if "helper" in r["proc"]]
 assert caller_res and all(not r["from_cache"] for r in caller_res), caller_res
 assert helper_res and all(not r["from_cache"] for r in helper_res), helper_res
 ' "$c4" || fail "cache contract-change invalidation test failed: $c4"
-pass "cache hit & contract-keyed invalidation"
+# 7e. Change rlimit: cache MUST miss (deterministic rlimit keying)
+c5="$("$ODIN_BIN" verify "$CACHE_PKG" -verify-z3="$Z3_LIB" -verify-cache="$CACHE_DIR" -verify-rlimit=1234567 -verify-format=json 2>&1)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is True and d["cached"] == 0 and d["proved"] > 0, d
+' "$c5" || fail "cache rlimit-change invalidation test failed: $c5"
+pass "cache hit & contract/rlimit-keyed invalidation"
 
 # 8. Non-#+verify backward compatibility
 "$ODIN_BIN" run "$SCRIPT_DIR/non_verify_compat"
@@ -173,8 +265,8 @@ echo "$g_out" | grep -q "Ghost variable" || fail "ghost leak wrong error: $g_out
 cat > "$TMP_DIR/reject_pure.odin" << 'EOF'
 #+verify
 package reject_pure
-impure :: proc(p: ^u64) [ #mut p ] { p^ = 1 }
-fake_pure :: proc(p: ^u64) -> u64 [ #pure ] { impure(p); return p^ }
+impure :: proc(p: ^u64) where #mut p { p^ = 1 }
+fake_pure :: proc(p: ^u64) -> u64 where #pure { impure(p); return p^ }
 EOF
 if p_out="$("$ODIN_BIN" verify "$TMP_DIR/reject_pure.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
     fail "impure call in #pure unexpectedly succeeded: $p_out"
@@ -187,26 +279,26 @@ cat > "$TMP_DIR/spread_and_ref_pass.odin" << 'EOF'
 #+verify
 package spread_and_ref_pass
 
-spread_grows :: proc(s: ^[dynamic]u64, xs: []u64) [
+spread_grows :: proc(s: ^[dynamic]u64, xs: []u64) where
 	#mut   s,
 	#grows s,
-	#post  len(s^) == #old(len(s^)) + len(xs),
-] {
+	#post  len(s^) == #old(len(s^)) + len(xs)
+{
 	_, _ = append(s, ..xs)
 }
 
-str_append_ok :: proc(s: ^[dynamic]u8) [
+str_append_ok :: proc(s: ^[dynamic]u8) where
 	#mut   s,
 	#grows s,
-	#post  len(s^) == #old(len(s^)) + 5,
-] {
+	#post  len(s^) == #old(len(s^)) + 5
+{
 	_, _ = append(s, "hello")
 }
 
-bump_all_by_ref :: proc(xs: []u64) [
+bump_all_by_ref :: proc(xs: []u64) where
 	#mut xs,
-	#pre len(xs) >= 1,
-] {
+	#pre len(xs) >= 1
+{
 	for &x in xs {
 		x = x | 1
 	}
@@ -219,17 +311,17 @@ cat > "$TMP_DIR/spread_and_ref_neg.odin" << 'EOF'
 #+verify
 package spread_and_ref_neg
 
-bad_spread_len :: proc(s: ^[dynamic]u64, xs: []u64) [
+bad_spread_len :: proc(s: ^[dynamic]u64, xs: []u64) where
 	#mut  s,
-	#post len(s^) == #old(len(s^)) + 1,
-] {
+	#post len(s^) == #old(len(s^)) + 1
+{
 	_, _ = append(s, ..xs)
 }
 
-bad_str_len :: proc(s: ^[dynamic]u8) [
+bad_str_len :: proc(s: ^[dynamic]u8) where
 	#mut  s,
-	#post len(s^) == #old(len(s^)) + 4,
-] {
+	#post len(s^) == #old(len(s^)) + 4
+{
 	_, _ = append(s, "hello")
 }
 EOF
@@ -247,11 +339,11 @@ pass "spread append, string append, and for-& verification (positive + negative)
 cat > "$TMP_DIR/strict_ok.odin" << 'EOF'
 #+verify strict
 package strict_ok
-safe_add :: proc(a, b: u64) -> (r: u64) [
+safe_add :: proc(a, b: u64) -> (r: u64) where
 	#pure,
 	#pre  a <= max(u64) - b,
-	#post r == a + b,
-] {
+	#post r == a + b
+{
 	return a + b
 }
 main :: proc() {
@@ -267,7 +359,7 @@ echo "$st_ok_out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "strict_ok f
 cat > "$TMP_DIR/strict_reject_trusted.odin" << 'EOF'
 #+verify strict
 package strict_reject_trusted
-escape :: proc(x: u64) -> u64 [ #trusted ] {
+escape :: proc(x: u64) -> u64 where #trusted {
 	return x
 }
 EOF
@@ -322,7 +414,7 @@ f_anon :: proc(x: i64) -> u64 {
 	return g(x)
 }
 f_trusted_anon :: proc(x: u64) -> u64 {
-	g := proc(v: u64) -> u64 [ #trusted ] { return v }
+	g := proc(v: u64) -> u64 where #trusted { return v }
 	return g(x)
 }
 helper_err :: proc(p: rawptr) -> (u64, bool) { return 0, true }
@@ -369,10 +461,10 @@ echo "$out" | grep -q "refinement" || fail "p2_neg_dep wrong diagnostic: $out"
 cat > "$TMP_DIR/p2_neg_grows_clobber.odin" << 'EOF'
 #+verify
 package p2_neg_grows_clobber
-clobber :: proc(arr: ^[dynamic]u64, v: u64) [
+clobber :: proc(arr: ^[dynamic]u64, v: u64) where
 	#mut arr,
-	#grows arr,
-] {
+	#grows arr
+{
 	_, _ = append(arr, v)
 	if len(arr) > 1 {
 		arr[0] = v + 1
@@ -407,9 +499,9 @@ echo "$out" | grep -q "conservatively merged pointer alias" || fail "p2_neg_alia
 cat > "$TMP_DIR/p2_neg_poly.odin" << 'EOF'
 #+verify
 package p2_neg_poly
-bad_poly :: proc($T: typeid, a: T, b: T) -> (r: T) [
-	#post r >= a && r >= b,
-] {
+bad_poly :: proc($T: typeid, a: T, b: T) -> (r: T) where
+	#post r >= a && r >= b
+{
 	return a
 }
 caller :: proc(x: u32, y: u32) -> u32 {
@@ -435,11 +527,11 @@ pass "phase3_pass verify + erasure build & run"
 cat > "$TMP_DIR/p3_neg_map.odin" << 'EOF'
 #+verify
 package p3_neg_map
-bad_map_len :: proc(m: ^map[u64]u32, k: u64, v: u32) [
+bad_map_len :: proc(m: ^map[u64]u32, k: u64, v: u32) where
 	#mut m,
 	#pre len(m^) < 1000,
-	#post len(m^) == #old(len(m^)) + 1,
-] {
+	#post len(m^) == #old(len(m^)) + 1
+{
 	m^[k] = v
 }
 EOF
@@ -452,10 +544,10 @@ cat > "$TMP_DIR/p3_neg_sort.odin" << 'EOF'
 #+verify
 package p3_neg_sort
 import "core:slice"
-bad_strict_sort :: proc(s: []u64) [
+bad_strict_sort :: proc(s: []u64) where
 	#mut s,
-	#post #forall i in 0 ..< len(s): #forall j in 0 ..< len(s): i < j => s[i] < s[j],
-] {
+	#post #forall i in 0 ..< len(s): #forall j in 0 ..< len(s): i < j => s[i] < s[j]
+{
 	slice.sort(s)
 }
 EOF
@@ -469,10 +561,10 @@ pass "phase3_neg (map duplicate-key len bug, sort strict-less bug)"
 cat > "$TMP_DIR/reg_loop_alias.odin" << 'EOF'
 #+verify
 package reg_loop_alias
-bad_loop_alias :: proc() -> (res: u64) [ #post res == 2 ] {
+bad_loop_alias :: proc() -> (res: u64) where #post res == 2 {
 	x: u64 = 1; y: u64 = 2
 	p := &x
-	for i := 0; i < 2; i += 1 [ #inv 0 <= i && i <= 2, #inv y == 2, #decreases 2 - i ] {
+	for i := 0; i < 2; i += 1 where #inv 0 <= i && i <= 2, #inv y == 2, #decreases 2 - i {
 		p^ = 99
 		p = &y
 	}
@@ -487,7 +579,7 @@ echo "$out" | grep -q "conservatively merged pointer alias" || fail "reg_loop_al
 cat > "$TMP_DIR/reg_diff_root_write.odin" << 'EOF'
 #+verify
 package reg_diff_root_write
-bad_diff_root :: proc(c: bool) -> (res: u64) [ #post res == 3 ] {
+bad_diff_root :: proc(c: bool) -> (res: u64) where #post res == 3 {
 	x: u64 = 1; y: u64 = 2
 	p := &x
 	if c { p = &y }
@@ -503,7 +595,7 @@ echo "$out" | grep -q "conservatively merged pointer alias" || fail "reg_diff_ro
 cat > "$TMP_DIR/reg_branch_uninit.odin" << 'EOF'
 #+verify
 package reg_branch_uninit
-bad_uninit_branch :: proc(c: bool) -> (res: u64) [ #post res == 3 ] {
+bad_uninit_branch :: proc(c: bool) -> (res: u64) where #post res == 3 {
 	x: u64 = 1; y: u64 = 2
 	p: ^u64
 	if c { p = &x } else { p = &y }
@@ -519,7 +611,7 @@ echo "$out" | grep -q "conservatively merged pointer alias" || fail "reg_branch_
 cat > "$TMP_DIR/reg_stale_read.odin" << 'EOF'
 #+verify
 package reg_stale_read
-bad_stale_read :: proc(c: bool) -> (res: u64) [ #pre !c, #post res == 1 ] {
+bad_stale_read :: proc(c: bool) -> (res: u64) where #pre !c, #post res == 1 {
 	x: u64 = 1; y: u64 = 2
 	p := &x
 	if c { p = &y }
@@ -535,7 +627,7 @@ echo "$out" | grep -q "cannot read through conservatively merged pointer alias" 
 cat > "$TMP_DIR/reg_append_alias.odin" << 'EOF'
 #+verify
 package reg_append_alias
-bad_append_alias :: proc() -> (res: int) [ #post res == 0 ] {
+bad_append_alias :: proc() -> (res: int) where #post res == 0 {
 	a: [dynamic]u64; b: [dynamic]u64
 	p := &a
 	p = &b
@@ -552,16 +644,16 @@ echo "$out" | grep -q "conservatively merged pointer alias" || fail "reg_append_
 cat > "$TMP_DIR/reg_map_invariants.odin" << 'EOF'
 #+verify
 package reg_map_invariants
-map_zero_has :: proc(m: map[u64]u32, k: u64) [
+map_zero_has :: proc(m: map[u64]u32, k: u64) where
 	#pre len(m) == 0,
-	#post k not_in m,
-] {}
-map_del_exact :: proc(m: ^map[u64]u32, k: u64) [
+	#post k not_in m
+{}
+map_del_exact :: proc(m: ^map[u64]u32, k: u64) where
 	#mut m,
 	#pre k in m^,
 	#post len(m^) == #old(len(m^)) - 1,
-	#post len(m^) >= 0,
-] {
+	#post len(m^) >= 0
+{
 	delete_key(m, k)
 }
 EOF
@@ -571,11 +663,11 @@ echo "$out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "reg_map_invariant
 cat > "$TMP_DIR/reg_map_max_sat.odin" << 'EOF'
 #+verify
 package reg_map_max_sat
-map_max_not_false :: proc(m: ^map[u64]u32, k: u64, v: u32) [
+map_max_not_false :: proc(m: ^map[u64]u32, k: u64, v: u32) where
 	#mut m,
 	#pre len(m^) == max(int) && k not_in m^,
-	#post false,
-] {
+	#post false
+{
 	m^[k] = v
 }
 EOF
@@ -587,11 +679,11 @@ echo "$out" | grep -q "postcondition" || fail "reg_map_max_sat wrong diagnostic:
 cat > "$TMP_DIR/reg_unreachable.odin" << 'EOF'
 #+verify
 package reg_unreachable
-ok_unreach :: proc(x: u8) -> (r: u8) [
+ok_unreach :: proc(x: u8) -> (r: u8) where
 	#pure,
 	#pre x == 0 || x == 1,
-	#post r == x,
-] {
+	#post r == x
+{
 	switch x {
 	case 0: return 0
 	case 1: return 1
@@ -605,7 +697,7 @@ echo "$out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "reg_unreachable b
 cat > "$TMP_DIR/reg_unreachable_bad.odin" << 'EOF'
 #+verify
 package reg_unreachable_bad
-bad_unreach :: proc(x: u8) -> (r: u8) [ #pure ] {
+bad_unreach :: proc(x: u8) -> (r: u8) where #pure {
 	switch x { case 0: return 0 }
 	unreachable()
 }
@@ -642,7 +734,7 @@ Bf_Flags :: bit_field u8 {
 Color :: enum u8 { Red = 0, Green = 1, Blue = 2 }
 Reg_Mask :: distinct [4]u64
 
-base_is_rec :: spec(u: Base_Union) -> bool {
+base_is_rec :: #ghost #pure proc(u: Base_Union) -> bool {
 	switch _ in u {
 	case Rec_Idx: return true
 	case Typ_Idx: return false
@@ -650,11 +742,11 @@ base_is_rec :: spec(u: Base_Union) -> bool {
 	return false
 }
 
-unwrap_base :: proc(u: Base_Union) -> (r: u32) [
+unwrap_base :: proc(u: Base_Union) -> (r: u32) where
 	#pure,
 	#post base_is_rec(u) => r == 1,
-	#post !base_is_rec(u) => r == 2,
-] {
+	#post !base_is_rec(u) => r == 2
+{
 	switch _ in u {
 	case Rec_Idx: return 1
 	case Typ_Idx: return 2
@@ -662,17 +754,17 @@ unwrap_base :: proc(u: Base_Union) -> (r: u32) [
 	unreachable()
 }
 
-nested_err_make :: proc(c: u32) -> (e: Nested_Err) [
+nested_err_make :: proc(c: u32) -> (e: Nested_Err) where
 	#pure,
-	#post e != nil,
-] {
+	#post e != nil
+{
 	return Fail_Detail{code = c}
 }
 
-nested_err_code :: proc(e: Nested_Err) -> u32 [
+nested_err_code :: proc(e: Nested_Err) -> u32 where
 	#pure,
-	#pre e != nil,
-] {
+	#pre e != nil
+{
 	switch w in e {
 	case Maybe(Fail_Detail):
 		v := w.(Fail_Detail)
@@ -681,9 +773,9 @@ nested_err_code :: proc(e: Nested_Err) -> u32 [
 	unreachable()
 }
 
-defer_lifo :: proc() -> (r: u64) [
-	#post r == 20,
-] {
+defer_lifo :: proc() -> (r: u64) where
+	#post r == 20
+{
 	x: u64 = 1
 	{
 		defer x *= 2
@@ -692,12 +784,12 @@ defer_lifo :: proc() -> (r: u64) [
 	return x
 }
 
-or_return_test :: proc(x: u64) -> (r: u64, ok: bool) [
-	#post ok => r == x + 1,
-] {
-	helper :: proc(v: u64) -> (res: u64, good: bool) [
-		#post good => (res == v && res < max(u64)),
-	] {
+or_return_test :: proc(x: u64) -> (r: u64, ok: bool) where
+	#post ok => r == x + 1
+{
+	helper :: proc(v: u64) -> (res: u64, good: bool) where
+		#post good => (res == v && res < max(u64))
+{
 		if v == max(u64) do return 0, false
 		return v, true
 	}
@@ -705,48 +797,48 @@ or_return_test :: proc(x: u64) -> (r: u64, ok: bool) [
 	return a + 1, true
 }
 
-or_else_test :: proc(m: Maybe(u32)) -> (r: u32) [
+or_else_test :: proc(m: Maybe(u32)) -> (r: u32) where
 	#pure,
-	#post (m == nil) => r == 7,
-] {
+	#post (m == nil) => r == 7
+{
 	return m.? or_else 7
 }
 
-bit_intrinsics :: proc(x: u32) -> (a, b: u32) [
+bit_intrinsics :: proc(x: u32) -> (a, b: u32) where
 	#pure,
-	#post a == x && b == x,
-] {
+	#post a == x && b == x
+{
 	return intrinsics.reverse_bits(intrinsics.reverse_bits(x)),
 	       intrinsics.byte_swap(intrinsics.byte_swap(x))
 }
 
-float_bit_roundtrip :: proc(bits: u64) -> (out: u64) [
+float_bit_roundtrip :: proc(bits: u64) -> (out: u64) where
 	#pure,
-	#post out == bits,
-] {
+	#post out == bits
+{
 	f := transmute(f64)bits
 	return transmute(u64)f
 }
 
-zero_make_test :: proc(n: int) -> (r: u64) [
+zero_make_test :: proc(n: int) -> (r: u64) where
 	#pre n >= 1,
-	#post r == 0,
-] {
+	#post r == 0
+{
 	buf := make([]u64, n)
 	defer delete(buf)
 	return buf[0]
 }
 
-bitfield_read :: proc(f: Bf_Flags) -> u8 [
-	#pure,
-] {
+bitfield_read :: proc(f: Bf_Flags) -> u8 where
+	#pure
+{
 	return f.lo
 }
 
-fixed_array_bitwise :: proc(a, b: Reg_Mask) -> (c: Reg_Mask) [
+fixed_array_bitwise :: proc(a, b: Reg_Mask) -> (c: Reg_Mask) where
 	#pure,
-	#post c[0] == (a[0] & b[0]),
-] {
+	#post c[0] == (a[0] & b[0])
+{
 	return a & b
 }
 
@@ -763,22 +855,22 @@ enum_and_reverse_for :: proc(s: []u64) -> (sum: u64) {
 }
 
 Box :: struct { val: u64 }
-read_box :: proc(b: ^Box) -> (v: u64) [
+read_box :: proc(b: ^Box) -> (v: u64) where
 	#pure,
-	#post v == b.val,
-] {
+	#post v == b.val
+{
 	return b.val
 }
 
-pure_loop_no_havoc :: proc(b: ^Box, n: int) -> (r: u64) [
+pure_loop_no_havoc :: proc(b: ^Box, n: int) -> (r: u64) where
 	#pre n >= 0 && b.val == 42,
-	#post r == 42,
-] {
+	#post r == 42
+{
 	acc: u64 = 42
-	for i in 0 ..< n [
+	for i in 0 ..< n where
 		#inv 0 <= i && i <= n,
-		#inv acc == 42,
-	] {
+		#inv acc == 42
+{
 		acc = read_box(b)
 	}
 	return acc
@@ -804,7 +896,7 @@ package phase4_neg
 
 import "base:intrinsics"
 
-bad_defer_order :: proc() -> (r: u64) [ #post r == 11 ] {
+bad_defer_order :: proc() -> (r: u64) where #post r == 11 {
 	x: u64 = 1
 	{
 		defer x *= 2
@@ -813,7 +905,7 @@ bad_defer_order :: proc() -> (r: u64) [ #post r == 11 ] {
 	return x
 }
 
-bad_bswap :: proc(x: u32) -> (r: u32) [ #pure, #post r == x ] {
+bad_bswap :: proc(x: u32) -> (r: u32) where #pure, #post r == x {
 	return intrinsics.byte_swap(x)
 }
 
@@ -821,7 +913,7 @@ Rec_A :: distinct u32
 Rec_B :: distinct u32
 U_AB :: union #no_nil { Rec_A, Rec_B }
 
-bad_distinct_switch :: proc(u: U_AB) -> (r: u32) [ #pure, #post r == 1 ] {
+bad_distinct_switch :: proc(u: U_AB) -> (r: u32) where #pure, #post r == 1 {
 	switch _ in u {
 	case Rec_A: return 1
 	case Rec_B: return 2
@@ -847,10 +939,10 @@ import "base:intrinsics"
 import "core:fmt"
 import "core:slice"
 
-switch_fallthrough_ok :: proc(x: int) -> (r: int) [
+switch_fallthrough_ok :: proc(x: int) -> (r: int) where
 	#post x == 1 => r == 30,
-	#post x == 2 => r == 20,
-] {
+	#post x == 2 => r == 20
+{
 	acc := 0
 	switch x {
 	case 1:
@@ -864,22 +956,22 @@ switch_fallthrough_ok :: proc(x: int) -> (r: int) [
 
 Bit_Item :: enum u8 { A = 0, B = 1, C = 2 }
 
-reverse_bitset_ok :: proc(s: bit_set[Bit_Item]) -> (prev: int) [
-	#post prev >= 0,
-] {
+reverse_bitset_ok :: proc(s: bit_set[Bit_Item]) -> (prev: int) where
+	#post prev >= 0
+{
 	prev = 10
-	#reverse for item in s [
-		#inv prev >= 0,
-	] {
+	#reverse for item in s where
+		#inv prev >= 0
+{
 		assert(int(item) >= 0)
 		prev = int(item)
 	}
 	return prev
 }
 
-branch_shadow_preserve :: proc(c: bool) -> (r: int) [
-	#post r == 42,
-] {
+branch_shadow_preserve :: proc(c: bool) -> (r: int) where
+	#post r == 42
+{
 	x: int = 42
 	if c {
 		x: bool = true
@@ -888,16 +980,16 @@ branch_shadow_preserve :: proc(c: bool) -> (r: int) [
 	return x
 }
 
-keyed_array_ok :: proc() -> (a, b: int) [
-	#post a == 0 && b == 99,
-] {
+keyed_array_ok :: proc() -> (a, b: int) where
+	#post a == 0 && b == 99
+{
 	arr := [4]int{2 = 99}
 	return arr[0], arr[2]
 }
 
-long_string_len_ok :: proc() -> (n: int) [
-	#post n == 80,
-] {
+long_string_len_ok :: proc() -> (n: int) where
+	#post n == 80
+{
 	s :: "01234567890123456789012345678901234567890123456789012345678901234567890123456789"
 	return len(s)
 }
@@ -909,39 +1001,39 @@ Big_State :: struct {
 	count: int,
 }
 
-big_state_read :: proc(s: ^Big_State) -> (r: int) [
+big_state_read :: proc(s: ^Big_State) -> (r: int) where
 	#pre s != nil,
 	#pre s.count >= 0 && s.count < 100,
-	#post r == s.count + 1,
-] {
+	#post r == s.count + 1
+{
 	return s.count + 1
 }
 
-big_state_caller :: proc(s: ^Big_State) -> (r: int) [
+big_state_caller :: proc(s: ^Big_State) -> (r: int) where
 	#pre s != nil,
 	#pre s.count >= 0 && s.count < 100,
-	#post r == s.count + 1,
-] {
+	#post r == s.count + 1
+{
 	return big_state_read(s)
 }
 
-named_default_helper :: proc(a: int = 10, b: int = 20, c: int = 30) -> (r: int) [
+named_default_helper :: proc(a: int = 10, b: int = 20, c: int = 30) -> (r: int) where
 	#pre a >= 0 && a <= 100 && b >= 0 && b <= 100 && c >= 0 && c <= 100,
-	#post r == a + b * 2 + c * 3,
-] {
+	#post r == a + b * 2 + c * 3
+{
 	return a + b * 2 + c * 3
 }
 
-named_default_ok :: proc() -> (r: int) [
-	#post r == 10 + 20 * 2 + 5 * 3,
-] {
+named_default_ok :: proc() -> (r: int) where
+	#post r == 10 + 20 * 2 + 5 * 3
+{
 	return named_default_helper(c = 5)
 }
 
-defer_nested_block_ok :: proc(x: int) -> (r: int) [
+defer_nested_block_ok :: proc(x: int) -> (r: int) where
 	#pre x >= 0 && x < 100,
-	#post r == x,
-] {
+	#post r == x
+{
 	tmp := 0
 	defer {
 		if x > 0 {
@@ -952,18 +1044,18 @@ defer_nested_block_ok :: proc(x: int) -> (r: int) [
 	return x
 }
 
-step_cond :: proc(i: int) -> (ok: bool) [
+step_cond :: proc(i: int) -> (ok: bool) where
 	#pure,
-	#post ok == (i < 5),
-] {
+	#post ok == (i < 5)
+{
 	return i < 5
 }
 
-loop_call_cond_ok :: proc() -> (r: int) [
-	#post 0 <= r && r <= 5,
-] {
+loop_call_cond_ok :: proc() -> (r: int) where
+	#post 0 <= r && r <= 5
+{
 	i := 0
-	for step_cond(i) [ #inv 0 <= i && i <= 5 ] {
+	for step_cond(i) where #inv 0 <= i && i <= 5 {
 		i += 1
 	}
 	return i
@@ -971,54 +1063,54 @@ loop_call_cond_ok :: proc() -> (r: int) [
 
 Counter_Iter :: struct { cur, limit: int }
 
-counter_next :: proc(it: ^Counter_Iter) -> (val: int, ok: bool) [
+counter_next :: proc(it: ^Counter_Iter) -> (val: int, ok: bool) where
 	#mut it,
 	#pre it != nil,
 	#pre 0 <= it.cur && it.cur <= it.limit && it.limit <= 100,
 	#post 0 <= it.cur && it.cur <= it.limit && it.limit == #old(it.limit),
-	#post !ok || (0 <= val && val < it.limit),
-] {
+	#post !ok || (0 <= val && val < it.limit)
+{
 	if it.cur >= it.limit do return 0, false
 	val = it.cur
 	it.cur += 1
 	return val, true
 }
 
-iter_for_in_ok :: proc() -> (last: int) [
-	#post 0 <= last && last <= 10,
-] {
+iter_for_in_ok :: proc() -> (last: int) where
+	#post 0 <= last && last <= 10
+{
 	it := Counter_Iter{cur = 0, limit = 10}
 	last = 0
-	for v in counter_next(&it) [
+	for v in counter_next(&it) where
 		#inv 0 <= it.cur && it.cur <= it.limit && it.limit == 10,
-		#inv 0 <= last && last <= 10,
-	] {
+		#inv 0 <= last && last <= 10
+{
 		if v >= 0 && v <= 10 do last = v
 	}
 	return last
 }
 
-ptr_return_nil_post_ok :: proc(xs: []Counter_Iter, want: int) -> (found: ^Counter_Iter) [
-	#post found == nil || found.limit == want,
-] {
+ptr_return_nil_post_ok :: proc(xs: []Counter_Iter, want: int) -> (found: ^Counter_Iter) where
+	#post found == nil || found.limit == want
+{
 	for &x in xs {
 		if x.limit == want do return &x
 	}
 	return nil
 }
 
-ptr_return_nil_caller_ok :: proc(xs: []Counter_Iter, want: int) -> (r: int) [
+ptr_return_nil_caller_ok :: proc(xs: []Counter_Iter, want: int) -> (r: int) where
 	#pre want >= 0 && want <= 100,
-	#post r == 0 || r == want,
-] {
+	#post r == 0 || r == want
+{
 	p := ptr_return_nil_post_ok(xs, want)
 	if p == nil do return 0
 	return p.limit
 }
 
-overflow_intrinsics_ok :: proc(a, b: u32, x, y: u8) -> (ok: bool) [
-	#post ok == true,
-] {
+overflow_intrinsics_ok :: proc(a, b: u32, x, y: u8) -> (ok: bool) where
+	#post ok == true
+{
 	s, add_ov := intrinsics.overflow_add(a, b)
 	if !add_ov do assert(u64(s) == u64(a) + u64(b))
 	d, sub_ov := intrinsics.overflow_sub(a, b)
@@ -1028,9 +1120,9 @@ overflow_intrinsics_ok :: proc(a, b: u32, x, y: u8) -> (ok: bool) [
 	return true
 }
 
-stdlib_models_ok :: proc(xs: []u32) -> (n: int) [
-	#post n == 0 || n == len(xs),
-] {
+stdlib_models_ok :: proc(xs: []u32) -> (n: int) where
+	#post n == 0 || n == len(xs)
+{
 	cloned, err := slice.clone(xs, context.allocator)
 	if err != nil do return 0
 	defer delete(cloned)
@@ -1089,10 +1181,10 @@ bad_fallthrough_div0 :: proc(x: int) -> int {
 
 Bit_Item2 :: enum u8 { A = 0, B = 1, C = 2 }
 
-bad_reverse_bitset :: proc(s: bit_set[Bit_Item2]) -> (last: int) [
+bad_reverse_bitset :: proc(s: bit_set[Bit_Item2]) -> (last: int) where
 	#pre .A in s && .C in s,
-	#post last == 2,
-] {
+	#post last == 2
+{
 	last = -1
 	#reverse for item in s {
 		last = int(item)
@@ -1102,24 +1194,24 @@ bad_reverse_bitset :: proc(s: bit_set[Bit_Item2]) -> (last: int) [
 
 NonNeg :: int[it >= 0]
 
-bad_defer_refinement :: proc(p: ^NonNeg) [ #mut p ] {
+bad_defer_refinement :: proc(p: ^NonNeg) where #mut p {
 	defer p^ = -1
 	p^ = 5
 }
 
 Pair :: struct { a, b: u64 }
 
-bad_pruned_struct_eq :: proc(p: Pair) -> (r: bool) [
-	#post r == true,
-] {
+bad_pruned_struct_eq :: proc(p: Pair) -> (r: bool) where
+	#post r == true
+{
 	q := p
 	q.b = p.b ~ 1
 	return p == q
 }
 
-named_pre_callee :: proc(a: int = 1, b: int = 1) -> int [
-	#pre b != 0,
-] {
+named_pre_callee :: proc(a: int = 1, b: int = 1) -> int where
+	#pre b != 0
+{
 	return a / b
 }
 
@@ -1127,9 +1219,9 @@ bad_named_arg_order :: proc() -> int {
 	return named_pre_callee(b = 0, a = 5)
 }
 
-non_nil_ptr_callee :: proc(p: ^Pair) -> u64 [
-	#pre p != nil,
-] {
+non_nil_ptr_callee :: proc(p: ^Pair) -> u64 where
+	#pre p != nil
+{
 	return p.a
 }
 
@@ -1137,9 +1229,9 @@ bad_pass_nil_ptr :: proc() -> u64 {
 	return non_nil_ptr_callee(nil)
 }
 
-bad_overflow_add_claim :: proc(a, b: u32) -> (r: u32) [
-	#post u64(r) == u64(a) + u64(b),
-] {
+bad_overflow_add_claim :: proc(a, b: u32) -> (r: u32) where
+	#post u64(r) == u64(a) + u64(b)
+{
 	s, _ := intrinsics.overflow_add(a, b)
 	return s
 }
@@ -1158,7 +1250,7 @@ cat > "$TMP_DIR/phase4b_pure_icall_neg.odin" << 'EOF'
 #+verify
 package phase4b_pure_icall_neg
 
-bad_pure_icall :: proc(f: proc(int) -> int, x: int) -> int [ #pure ] {
+bad_pure_icall :: proc(f: proc(int) -> int, x: int) -> int where #pure {
 	return f(x)
 }
 EOF
@@ -1185,9 +1277,9 @@ Node :: struct {
 	children: [dynamic]Node,
 }
 
-take_cb :: proc(cb: proc "contextless" (u32) -> u32, x: u32) -> u32 [
-	#pre cb != nil,
-] {
+take_cb :: proc(cb: proc "contextless" (u32) -> u32, x: u32) -> u32 where
+	#pre cb != nil
+{
 	return cb(x)
 }
 
@@ -1195,20 +1287,20 @@ imported_proc_val_ok :: proc(x: u32) -> u32 {
 	return take_cb(bits.from_be_u32, x)
 }
 
-raw_data_read_ok :: proc(buf: []u8, off: int) -> (ok: bool, magic: u32) [
+raw_data_read_ok :: proc(buf: []u8, off: int) -> (ok: bool, magic: u32) where
 	#pre off >= 0 && off <= len(buf) && len(buf) - off >= size_of(Hdr),
-	#post ok == true,
-] {
+	#post ok == true
+{
 	h := (^Hdr)(raw_data(buf[off:]))
 	assert(h != nil)
 	return true, h.magic
 }
 
-raw_data_write_preserves_len :: proc(buf: ^[dynamic]u8, val: Hdr) [
+raw_data_write_preserves_len :: proc(buf: ^[dynamic]u8, val: Hdr) where
 	#mut buf,
 	#pre len(buf^) >= size_of(Hdr),
-	#post len(buf^) == #old(len(buf^)),
-] {
+	#post len(buf^) == #old(len(buf^))
+{
 	(^Hdr)(raw_data(buf^[:]))^ = val
 }
 
@@ -1230,20 +1322,20 @@ rawptr_nil_back_ok :: proc(user: rawptr) -> (r: u32) {
 	return h.flags
 }
 
-var_sum_first :: proc(xs: ..u8) -> (n: int, first: u8) [
+var_sum_first :: proc(xs: ..u8) -> (n: int, first: u8) where
 	#pre len(xs) <= 8,
 	#post n == len(xs),
-	#post len(xs) >= 1 => first == xs[0],
-] {
+	#post len(xs) >= 1 => first == xs[0]
+{
 	if len(xs) == 0 {
 		return 0, 0
 	}
 	return len(xs), xs[0]
 }
 
-variadic_calls_ok :: proc() -> (r: int) [
-	#post r == 10,
-] {
+variadic_calls_ok :: proc() -> (r: int) where
+	#post r == 10
+{
 	n0, _ := var_sum_first()
 	assert(n0 == 0)
 	n3, f3 := var_sum_first(7, 8, 9)
@@ -1251,9 +1343,9 @@ variadic_calls_ok :: proc() -> (r: int) [
 	return n3 + int(f3)
 }
 
-json_value_ok :: proc(v: json.Value) -> (r: int) [
-	#post r >= 0,
-] {
+json_value_ok :: proc(v: json.Value) -> (r: int) where
+	#post r >= 0
+{
 	if obj, ok := v.(json.Object); ok {
 		return len(obj)
 	}
@@ -1263,26 +1355,26 @@ json_value_ok :: proc(v: json.Value) -> (r: int) [
 	return 0
 }
 
-json_wrap_ok :: proc() -> (ok: bool) [
-	#post ok == true,
-] {
+json_wrap_ok :: proc() -> (ok: bool) where
+	#post ok == true
+{
 	v: json.Value = json.Integer(42)
 	iv, is_int := v.(json.Integer)
 	assert(is_int && iv == 42)
 	return is_int
 }
 
-rec_struct_ok :: proc(n: Node) -> (r: int) [
-	#post r == 99,
-] {
+rec_struct_ok :: proc(n: Node) -> (r: int) where
+	#post r == 99
+{
 	m := n
 	m.val = 99
 	return m.val
 }
 
-context_assign_and_local_struct_ok :: proc(a: runtime.Allocator) -> (r: int) [
-	#post r == 7,
-] {
+context_assign_and_local_struct_ok :: proc(a: runtime.Allocator) -> (r: int) where
+	#post r == 7
+{
 	Local_Pair :: struct {
 		x: int,
 		y: int,
@@ -1294,11 +1386,11 @@ context_assign_and_local_struct_ok :: proc(a: runtime.Allocator) -> (r: int) [
 	return p.x + p.y
 }
 
-map_addr_index_ok :: proc(m: ^map[u64]u32, k: u64) -> (r: u32) [
+map_addr_index_ok :: proc(m: ^map[u64]u32, k: u64) -> (r: u32) where
 	#mut m,
 	#pre k in m^ && m^[k] < max(u32),
-	#post m^[k] == #old(m^[k]) + 1 && r == m^[k],
-] {
+	#post m^[k] == #old(m^[k]) + 1 && r == m^[k]
+{
 	if p, ok := &m^[k]; ok {
 		assert(p != nil)
 		p^ += 1
@@ -1340,18 +1432,18 @@ Node :: struct {
 	children: [dynamic]Node,
 }
 
-bad_raw_cast_oob :: proc(buf: []u8) -> u32 [
-	#pre len(buf) >= 4,
-] {
+bad_raw_cast_oob :: proc(buf: []u8) -> u32 where
+	#pre len(buf) >= 4
+{
 	h := (^Hdr)(raw_data(buf))
 	return h.magic
 }
 
-bad_raw_write_stale :: proc(buf: []u8) [
+bad_raw_write_stale :: proc(buf: []u8) where
 	#mut buf,
 	#pre len(buf) >= 4,
-	#post buf[0] == 0,
-] {
+	#post buf[0] == 0
+{
 	buf[0] = 0
 	p := (^u32)(raw_data(buf))
 	p^ = 0x12345678
@@ -1364,10 +1456,10 @@ bad_rawptr_nil_claim :: proc(user: rawptr) {
 	}
 }
 
-var_max4 :: proc(xs: ..u8) -> (r: int) [
+var_max4 :: proc(xs: ..u8) -> (r: int) where
 	#pre len(xs) <= 4,
-	#post r == len(xs),
-] {
+	#post r == len(xs)
+{
 	return len(xs)
 }
 
@@ -1375,25 +1467,25 @@ bad_variadic_pre :: proc() -> int {
 	return var_max4(1, 2, 3, 4, 5)
 }
 
-bad_json_tag_claim :: proc() -> (ok: bool) [
-	#post ok == true,
-] {
+bad_json_tag_claim :: proc() -> (ok: bool) where
+	#post ok == true
+{
 	v: json.Value = json.Integer(42)
 	_, is_obj := v.(json.Object)
 	return is_obj
 }
 
-bad_rec_struct_val :: proc(n: Node) -> (r: int) [
-	#post r == 6,
-] {
+bad_rec_struct_val :: proc(n: Node) -> (r: int) where
+	#post r == 6
+{
 	m := n
 	m.val = 5
 	return m.val
 }
 
-bad_map_addr_ovf :: proc(m: ^map[u64]u32, k: u64) [
-	#mut m,
-] {
+bad_map_addr_ovf :: proc(m: ^map[u64]u32, k: u64) where
+	#mut m
+{
 	if p, ok := &m^[k]; ok {
 		p^ += 1
 	}
@@ -1408,5 +1500,99 @@ for pname in ["bad_raw_cast_oob", "bad_raw_write_stale", "bad_rawptr_nil_claim",
     assert hits, (pname, d["results"])
 ' "$p4cn_json" || fail "phase4c_neg validation failed: $p4cn_json"
 pass "phase4c_neg (raw_data OOB, raw write stale, rawptr nil, variadic pre, recursive json tag, recursive struct, map addr ovf)"
+
+# Legacy v1 surface rejection: [ ... ] clause blocks and spec/proof/model keywords
+cat > "$TMP_DIR/legacy_bracket_proc.odin" << 'EOF'
+#+verify
+package legacy_bracket_proc
+
+f :: proc(x: u32) -> u32 [ #pre x < 10 ] {
+	return x + 1
+}
+EOF
+if "$ODIN_BIN" verify "$TMP_DIR/legacy_bracket_proc.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache >/dev/null 2>&1; then
+    fail "legacy bracket proc clause block unexpectedly parsed"
+fi
+
+cat > "$TMP_DIR/legacy_bracket_struct.odin" << 'EOF'
+#+verify
+package legacy_bracket_struct
+
+S :: struct {
+	x: u32,
+} [ #inv x > 0 ]
+EOF
+if "$ODIN_BIN" verify "$TMP_DIR/legacy_bracket_struct.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache >/dev/null 2>&1; then
+    fail "legacy bracket struct clause block unexpectedly parsed"
+fi
+
+cat > "$TMP_DIR/legacy_bracket_for.odin" << 'EOF'
+#+verify
+package legacy_bracket_for
+
+f :: proc(n: u32) {
+	for i: u32 = 0; i < n; i += 1 [ #inv i <= n ] {}
+}
+EOF
+if "$ODIN_BIN" verify "$TMP_DIR/legacy_bracket_for.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache >/dev/null 2>&1; then
+    fail "legacy bracket for clause block unexpectedly parsed"
+fi
+
+cat > "$TMP_DIR/legacy_keywords.odin" << 'EOF'
+#+verify
+package legacy_keywords
+
+spec f :: proc(x: u32) -> u32 {
+	return x
+}
+EOF
+if "$ODIN_BIN" verify "$TMP_DIR/legacy_keywords.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache >/dev/null 2>&1; then
+    fail "legacy spec keyword unexpectedly parsed"
+fi
+pass "legacy_surface_rejected ([...] clause blocks on proc/struct/for, spec/proof/model keywords)"
+
+# Soundness regression: nested pruned struct mutation before uninterpreted #pure call must fail
+cat > "$TMP_DIR/opaque_nested_neg.odin" << 'EOF'
+#+verify
+package opaque_nested_neg
+
+Inner :: struct {
+	a: u64,
+	b: u64,
+}
+
+Outer :: struct {
+	inner: Inner,
+	items: []Inner,
+	tag:   u64,
+}
+
+f :: proc(o: Outer) -> u64 where #pure, #trusted {
+	return o.inner.a + o.inner.b + o.tag
+}
+
+bad_nested_pruned :: proc(o: Outer) {
+	x := o
+	x.inner.b = 42
+	#assert f(x) == f(o)
+}
+
+bad_slice_elem_pruned :: proc(o: Outer) where #pre len(o.items) > 0 {
+	x := o
+	x.items[0].b = 42
+	#assert f(x) == f(o)
+}
+EOF
+on_json="$("$ODIN_BIN" verify "$TMP_DIR/opaque_nested_neg.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache -verify-format=json 2>&1 || true)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is False, d
+assert d["failed"] == 2, d
+procs = {r["proc"] for r in d["results"] if r["status"] == "refuted"}
+assert any(p.endswith("bad_nested_pruned") for p in procs), procs
+assert any(p.endswith("bad_slice_elem_pruned") for p in procs), procs
+' "$on_json" || fail "opaque_nested_neg validation failed: $on_json"
+pass "opaque_nested_neg (nested/slice pruned-field mutation rejected for uninterpreted #pure)"
 
 echo "ALL VERIFY TESTS PASSED!"

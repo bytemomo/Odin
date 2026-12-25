@@ -5,7 +5,6 @@
 #include "diag.cpp"
 #include "z3_dyn.cpp"
 #include "smt_z3.cpp"
-#include "model_check.cpp"
 #include "lower.cpp"
 #include "vcgen.cpp"
 #include "verify_driver.cpp"

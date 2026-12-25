@@ -14,13 +14,6 @@ struct Token;
 struct TokenPos;
 struct String;
 
-enum VerifyProcKind : u8 {
-	VerifyProc_None  = 0,
-	VerifyProc_Spec  = 1,
-	VerifyProc_Proof = 2,
-	VerifyProc_Model = 3,
-};
-
 enum VerifyClauseKind : u8 {
 	VerifyClause_Refine = 0,
 	VerifyClause_Pre,
@@ -33,10 +26,7 @@ enum VerifyClauseKind : u8 {
 	VerifyClause_Wrapping,
 	VerifyClause_Trusted,
 	VerifyClause_Pure,
-	VerifyClause_Bmc,
-	VerifyClause_Depth,
-	VerifyClause_States,
-	VerifyClause_Unwind,
+	VerifyClause_Ghost,
 	VerifyClause_Oom,
 };
 
@@ -55,14 +45,8 @@ struct VerifyClauseList {
 	bool                is_no_overflow;
 	bool                is_trusted;
 	bool                is_pure;
-	bool                is_bmc;
+	bool                is_ghost;
 	bool                is_oom;
-	bool                has_depth;
-	bool                has_states;
-	bool                has_unwind;
-	Ast *               depth_expr;
-	Ast *               states_expr;
-	Ast *               unwind_expr;
 };
 
 struct VerifyDepParam {
@@ -124,6 +108,11 @@ struct VerifyConfig {
 	String       z3_path;
 	String       dump_smt_dir;
 	u32          timeout_ms;
+	u32          rlimit;
+	u32          threads;
+	u32          mem_mb;
+	bool         transitive;
+	bool         tree_mode;
 	bool         debug_contracts;
 };
 
@@ -132,10 +121,8 @@ gb_global VerifyConfig global_verify_config;
 struct VerifyState {
 	BlockingMutex                   mutex;
 	PtrMap<Ast *, VerifyClauseList *>    ast_clauses;
-	PtrMap<Ast *, VerifyProcKind>        ast_proc_kinds;
 	PtrMap<Ast *, VerifyExprNode *>      ast_verify_exprs;
 	PtrMap<Ast *, bool>                  ast_ghost;
-	PtrMap<Entity *, VerifyProcKind>     entity_proc_kinds;
 	PtrMap<Entity *, VerifyClauseList *> entity_clauses;
 	PtrMap<Entity *, bool>               entity_ghost;
 	PtrMap<Type *, VerifyClauseList *>   type_clauses;
@@ -154,13 +141,8 @@ gb_internal void verify_state_init(void);
 gb_internal bool verify_file_enabled(AstFile *f);
 gb_internal bool verify_file_strict(AstFile *f);
 gb_internal bool verify_is_erased_entity(Entity *e);
-gb_internal bool verify_is_spec_proc(Entity *e);
-gb_internal bool verify_is_proof_proc(Entity *e);
-gb_internal bool verify_is_model_proc(Entity *e);
 gb_internal bool verify_is_ghost_entity(Entity *e);
 gb_internal bool verify_is_ghost_ast(Ast *node);
-gb_internal VerifyProcKind verify_get_ast_proc_kind(Ast *node);
-gb_internal VerifyProcKind verify_get_entity_proc_kind(Entity *e);
 gb_internal VerifyClauseList *verify_get_ast_clauses(Ast *node);
 gb_internal VerifyClauseList *verify_get_entity_clauses(Entity *e);
 gb_internal VerifyClauseList *verify_get_type_clauses(Type *t);
@@ -171,10 +153,8 @@ gb_internal VerifyDepTypeInst *verify_get_ast_dep_type_inst(Ast *node);
 gb_internal VerifyExprNode *verify_get_ast_expr(Ast *node);
 
 gb_internal void verify_set_ast_clauses(Ast *node, VerifyClauseList *clauses);
-gb_internal void verify_set_ast_proc_kind(Ast *node, VerifyProcKind kind);
 gb_internal void verify_set_ast_expr(Ast *node, VerifyExprNode *expr);
 gb_internal void verify_set_ast_ghost(Ast *node);
-gb_internal void verify_set_entity_proc_kind(Entity *e, VerifyProcKind kind);
 gb_internal void verify_set_entity_clauses(Entity *e, VerifyClauseList *clauses);
 gb_internal void verify_set_entity_ghost(Entity *e);
 gb_internal void verify_set_type_clauses(Type *t, VerifyClauseList *clauses);
@@ -185,19 +165,18 @@ gb_internal void verify_set_ast_dep_type_inst(Ast *node, VerifyDepTypeInst *inst
 gb_internal void verify_clone_ast_meta(Ast *src, Ast *dst, AstFile *f);
 
 gb_internal bool verify_parse_file_tag(AstFile *f, Token tok, String s);
-gb_internal VerifyClauseList *verify_try_parse_clause_block(AstFile *f, bool allow_bare_refine);
 gb_internal VerifyClauseList *verify_try_parse_type_refinement(AstFile *f);
+gb_internal void verify_skip_newline_for_where(AstFile *f);
+gb_internal void verify_try_parse_where_clauses(AstFile *f, Token *odin_where_tok, Array<Ast *> *odin_where_clauses, VerifyClauseList **verify_out, bool allow_odin_where);
 gb_internal bool verify_is_dep_type_decl_start(AstFile *f);
 gb_internal VerifyDepType *verify_try_parse_dep_type(AstFile *f);
-gb_internal Ast *verify_try_parse_template_lit(AstFile *f, Token tok);
 gb_internal Ast *verify_try_parse_hash_directive(AstFile *f, Token token, Token name);
+gb_internal Ast *verify_try_parse_stmt_directive(AstFile *f, Token hash_token, Token name);
 gb_internal Ast *verify_try_parse_implies(AstFile *f, Ast *lhs);
-gb_internal bool verify_is_clause_block_start(AstFile *f);
 gb_internal bool verify_is_type_refinement_start(AstFile *f);
-gb_internal bool verify_is_template_keyword(AstFile *f, Token tok);
-gb_internal void verify_skip_newline_for_clause_block(AstFile *f, bool allow_bare);
 gb_internal bool verify_is_assert_expr_form(AstFile *f);
 gb_internal bool verify_clause_list_targets_slice(VerifyClauseList *cl, Ast *elem);
+gb_internal bool verify_discover_tree_packages(String root_dir, String *init_out, Array<String> *extra_out);
 
 gb_internal void verify_check_attach_type_refinement(CheckerContext *c, Ast *type_node, Type *t);
 gb_internal void verify_check_attach_dep_type(CheckerContext *c, Ast *type_node, Type *t);

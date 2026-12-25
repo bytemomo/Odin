@@ -258,13 +258,15 @@ std::string cache_key_for_func(
 	const Program &prog,
 	const Func &fn,
 	const std::string &z3_version,
-	const std::string &flags_digest
+	uint32_t rlimit
 ) {
+	char opts_buf[64];
+	snprintf(opts_buf, sizeof(opts_buf), "rlimit=%u;strict=%d", rlimit, fn.is_strict ? 1 : 0);
 	std::string buf;
 	buf.reserve(256);
-	cache_impl::append_field(&buf, "odin-verify-v1");
+	cache_impl::append_field(&buf, "odin-verify-v2");
 	cache_impl::append_field(&buf, z3_version);
-	cache_impl::append_field(&buf, flags_digest);
+	cache_impl::append_field(&buf, std::string(opts_buf));
 	cache_impl::append_field(&buf, hash_func_contract(fn));
 	cache_impl::append_field(&buf, hash_func_body(prog, fn));
 	return sha256_hex(buf);
@@ -283,7 +285,7 @@ bool cache_lookup(const std::string &cache_dir, const std::string &key, uint32_t
 	size_t n = fread(hdr, 1, sizeof(hdr) - 1, fp);
 	fclose(fp);
 	hdr[n] = '\0';
-	if (strncmp(hdr, "odin-verify-v1\n", 15) != 0) {
+	if (strncmp(hdr, "odin-verify-v2\n", 15) != 0) {
 		return false;
 	}
 	if (vc_count_out != nullptr) {
@@ -322,7 +324,7 @@ bool cache_store(const std::string &cache_dir, const std::string &key, uint32_t 
 		return false;
 	}
 	char payload[64];
-	int plen = snprintf(payload, sizeof(payload), "odin-verify-v1\nvc_count=%u\n", vc_count);
+	int plen = snprintf(payload, sizeof(payload), "odin-verify-v2\nvc_count=%u\n", vc_count);
 	bool write_ok = (plen > 0) && (fwrite(payload, 1, (size_t)plen, fp) == (size_t)plen);
 	if (fflush(fp) != 0) {
 		write_ok = false;

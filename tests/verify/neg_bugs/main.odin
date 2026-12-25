@@ -13,27 +13,26 @@ shift_oob :: proc(a: u64, s: u64) -> u64 {
 	return a << s
 }
 
-bad_post :: proc(a: u64) -> (r: u64) [
+bad_post :: proc(a: u64) -> (r: u64) where
 	#pre  a < 100,
-	#post r > 10,
-] {
+	#post r > 10
+{
 	return a + 1
 }
 
 Pair :: struct {
 	lo: u64,
 	hi: u64,
-} [
-	lo < hi,
-]
+} where
+	#inv lo < hi
 
 bad_pair :: proc(x: u64) -> Pair {
 	return Pair{lo = x, hi = x}
 }
 
-slice_oob :: proc(xs: []u64, i: int) -> u64 [
-	#pre i >= 0,
-] {
+slice_oob :: proc(xs: []u64, i: int) -> u64 where
+	#pre i >= 0
+{
 	return xs[i]
 }
 

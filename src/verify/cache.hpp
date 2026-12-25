@@ -13,7 +13,7 @@ std::string cache_key_for_func(
 	const Program &prog,
 	const Func &fn,
 	const std::string &z3_version,
-	const std::string &flags_digest
+	uint32_t rlimit
 );
 
 bool cache_lookup(const std::string &cache_dir, const std::string &key, uint32_t *vc_count_out = nullptr);
