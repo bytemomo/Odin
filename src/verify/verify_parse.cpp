@@ -14,6 +14,7 @@ gb_internal void verify_state_ensure_init_locked(void) {
 	map_init(&global_verify_state.ast_dep_type_insts, 64);
 	map_init(&global_verify_state.ast_refinement_checked, 64);
 	map_init(&global_verify_state.ast_math_int, 64);
+	map_init(&global_verify_state.ast_slice_parent, 64);
 	global_verify_state.initialized = true;
 }
 
@@ -843,6 +844,162 @@ gb_internal bool verify_clause_list_targets_slice(VerifyClauseList *cl, Ast *ele
 		}
 	}
 	return false;
+}
+
+gb_internal bool verify_expr_compares_binder_with_nil(Ast *node, String binder_name) {
+	if (node == nullptr) return false;
+	VerifyExprNode *vn = verify_get_ast_expr(node);
+	if (vn != nullptr) {
+		return verify_expr_compares_binder_with_nil(vn->arg0, binder_name) ||
+		       verify_expr_compares_binder_with_nil(vn->arg1, binder_name);
+	}
+	switch (node->kind) {
+	case Ast_ParenExpr:
+		return verify_expr_compares_binder_with_nil(node->ParenExpr.expr, binder_name);
+	case Ast_UnaryExpr:
+		return verify_expr_compares_binder_with_nil(node->UnaryExpr.expr, binder_name);
+	case Ast_BinaryExpr:
+		if (node->BinaryExpr.op.kind == Token_CmpEq || node->BinaryExpr.op.kind == Token_NotEq) {
+			Ast *l = unparen_expr(node->BinaryExpr.left);
+			Ast *r = unparen_expr(node->BinaryExpr.right);
+			if (l && r && l->kind == Ast_Ident && r->kind == Ast_Ident) {
+				if ((l->Ident.token.string == binder_name && r->Ident.token.string == "nil") ||
+				    (r->Ident.token.string == binder_name && l->Ident.token.string == "nil")) {
+					return true;
+				}
+			}
+		}
+		return verify_expr_compares_binder_with_nil(node->BinaryExpr.left, binder_name) ||
+		       verify_expr_compares_binder_with_nil(node->BinaryExpr.right, binder_name);
+	}
+	return false;
+}
+
+gb_internal void verify_hoist_pointer_refinement(Ast *ptr, Ast *elem) {
+	if (ptr == nullptr || elem == nullptr) return;
+	VerifyClauseList *ecl = verify_get_ast_clauses(elem);
+	if (ecl == nullptr) return;
+	bool targets_ptr = false;
+	for (VerifyClause const &item : ecl->items) {
+		if (item.kind != VerifyClause_Refine) continue;
+		String binder_name = item.binder.kind == Token_Ident ? item.binder.string : str_lit("it");
+		if (verify_expr_compares_binder_with_nil(item.expr, binder_name)) {
+			targets_ptr = true;
+			break;
+		}
+	}
+	if (targets_ptr) {
+		verify_set_ast_clauses(elem, nullptr);
+		verify_set_ast_clauses(ptr, ecl);
+	}
+}
+
+gb_internal void verify_register_slice_parent(Ast *arr, Ast *elem) {
+	if (arr == nullptr || elem == nullptr) return;
+	mutex_lock(&global_verify_state.mutex);
+	verify_state_ensure_init_locked();
+	map_set(&global_verify_state.ast_slice_parent, elem, arr);
+	mutex_unlock(&global_verify_state.mutex);
+}
+
+gb_internal Ast *verify_get_slice_parent(Ast *elem) {
+	if (elem == nullptr) return nullptr;
+	mutex_lock(&global_verify_state.mutex);
+	verify_state_ensure_init_locked();
+	Ast **found = map_get(&global_verify_state.ast_slice_parent, elem);
+	Ast *res = found != nullptr ? *found : nullptr;
+	mutex_unlock(&global_verify_state.mutex);
+	return res;
+}
+
+gb_internal bool verify_type_ast_references_ident(Ast *node, String name) {
+	if (node == nullptr) return false;
+	switch (node->kind) {
+	case Ast_Ident:
+		return node->Ident.token.string == name;
+	case Ast_ParenExpr:
+		return verify_type_ast_references_ident(node->ParenExpr.expr, name);
+	case Ast_PointerType:
+		return verify_type_ast_references_ident(node->PointerType.type, name);
+	case Ast_MultiPointerType:
+		return verify_type_ast_references_ident(node->MultiPointerType.type, name);
+	case Ast_ArrayType:
+		return verify_type_ast_references_ident(node->ArrayType.elem, name) ||
+		       verify_type_ast_references_ident(node->ArrayType.count, name);
+	case Ast_DynamicArrayType:
+		return verify_type_ast_references_ident(node->DynamicArrayType.elem, name);
+	case Ast_MapType:
+		return verify_type_ast_references_ident(node->MapType.key, name) ||
+		       verify_type_ast_references_ident(node->MapType.value, name);
+	case Ast_DistinctType:
+		return verify_type_ast_references_ident(node->DistinctType.type, name);
+	case Ast_CallExpr:
+		if (verify_type_ast_references_ident(node->CallExpr.proc, name)) return true;
+		for (Ast *arg : node->CallExpr.args) {
+			if (verify_type_ast_references_ident(arg, name)) return true;
+		}
+		return false;
+	case Ast_BitSetType:
+		return verify_type_ast_references_ident(node->BitSetType.elem, name) ||
+		       verify_type_ast_references_ident(node->BitSetType.underlying, name);
+	}
+	return false;
+}
+
+gb_internal void verify_rewrite_parametric_type_decl(AstFile *f, Ast **lhs_name, Ast **rhs_val) {
+	if (f == nullptr || lhs_name == nullptr || rhs_val == nullptr || *lhs_name == nullptr || *rhs_val == nullptr) {
+		return;
+	}
+	Ast *lhs = unparen_expr(*lhs_name);
+	if (lhs == nullptr || lhs->kind != Ast_CallExpr) {
+		return;
+	}
+	Ast *proc_ident = unparen_expr(lhs->CallExpr.proc);
+	if (proc_ident == nullptr || proc_ident->kind != Ast_Ident || lhs->CallExpr.args.count == 0) {
+		return;
+	}
+	Array<VerifyDepParam> params = {};
+	array_init(&params, permanent_allocator(), 0, lhs->CallExpr.args.count);
+	bool any_type_param = false;
+	for (Ast *arg : lhs->CallExpr.args) {
+		Ast *u = unparen_expr(arg);
+		if (u == nullptr) return;
+		VerifyDepParam dp = {};
+		if (u->kind == Ast_Ident) {
+			dp.name = u->Ident.token;
+			dp.is_type_param = verify_type_ast_references_ident(*rhs_val, dp.name.string);
+		} else if (u->kind == Ast_PolyType && u->PolyType.type != nullptr && u->PolyType.type->kind == Ast_Ident) {
+			dp.name = u->PolyType.type->Ident.token;
+			dp.is_type_param = true;
+		} else {
+			return;
+		}
+		if (dp.is_type_param) any_type_param = true;
+		array_add(&params, dp);
+	}
+
+	Ast *rhs = *rhs_val;
+	VerifyClauseList *rhs_cl = verify_get_ast_clauses(rhs);
+
+	VerifyDepType *dt = permanent_alloc_item<VerifyDepType>();
+	dt->params = params;
+	dt->clauses = rhs_cl;
+	dt->rhs_template = rhs;
+	dt->decl_file = f;
+	dt->is_type_parametric = any_type_param;
+
+	*lhs_name = proc_ident;
+	if (any_type_param) {
+		Token dummy_tok = ast_token(rhs);
+		dummy_tok.kind = Token_Ident;
+		dummy_tok.string = str_lit("rawptr");
+		Ast *placeholder = ast_ident(f, dummy_tok);
+		verify_set_ast_dep_type(placeholder, dt);
+		*rhs_val = placeholder;
+	} else {
+		verify_set_ast_clauses(rhs, nullptr);
+		verify_set_ast_dep_type(rhs, dt);
+	}
 }
 
 gb_internal void verify_attach_proc_modifiers(Ast *node, bool set_ghost, bool set_pure, bool set_wrapping = false, bool set_trusted = false) {

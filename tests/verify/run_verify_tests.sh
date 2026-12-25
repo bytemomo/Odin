@@ -1595,4 +1595,51 @@ assert any(p.endswith("bad_slice_elem_pruned") for p in procs), procs
 ' "$on_json" || fail "opaque_nested_neg validation failed: $on_json"
 pass "opaque_nested_neg (nested/slice pruned-field mutation rejected for uninterpreted #pure)"
 
+# Phase B: First-class dependent types (positive verify + erasure build & run)
+out="$("$ODIN_BIN" verify "$SCRIPT_DIR/phaseB_pass" -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"
+echo "$out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "phaseB_pass failed: $out"
+"$ODIN_BIN" build "$SCRIPT_DIR/phaseB_pass" -verify -verify-z3="$Z3_LIB" -verify-no-cache -out:"$TMP_DIR/phaseB_pass_bin" >/dev/null
+"$TMP_DIR/phaseB_pass_bin"
+pass "phaseB_pass (dependent aliases, parametric indexed types, dependent structs, containers/slices/ptrs/maps/unions, dependent returns, narrowing, subtyping + erasure)"
+
+# Phase B: Negative soundness tests (all 20 must fail with type-refinement)
+pb_neg_json="$("$ODIN_BIN" verify "$SCRIPT_DIR/phaseB_neg" -verify-z3="$Z3_LIB" -verify-no-cache -verify-format=json 2>&1 || true)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is False, d
+assert d["unknown"] == 0 and d["errors"] == 0, d
+expected_procs = {
+    "bad_alias_zero",
+    "bad_pow2_three",
+    "bad_bit_width",
+    "bad_non_empty",
+    "bad_index_of",
+    "bad_aligned",
+    "bad_span_ctor",
+    "bad_span_mut_end",
+    "bad_span_mut_start",
+    "bad_known_bits_ctor",
+    "bad_aligned_range_ovf",
+    "bad_slice_elem_write",
+    "bad_fixed_array_lit",
+    "bad_dyn_append",
+    "bad_ptr_nil_call",
+    "bad_ptr_nullable_call",
+    "bad_map_val_write",
+    "bad_union_wrap",
+    "bad_dep_return",
+    "bad_subtyping",
+    "bad_zero_init_ptr_non_nil",
+    "bad_zero_init_nested_struct",
+    "bad_zero_init_fixed_array",
+}
+refuted = [r for r in d["results"] if r["status"] == "refuted"]
+assert len(refuted) >= len(expected_procs), (len(refuted), [(r["proc"], r["kind"]) for r in refuted])
+for ep in expected_procs:
+    hits = [r for r in refuted if r["proc"].endswith("." + ep) and r["kind"] == "type-refinement"]
+    assert hits, (ep, [(r["proc"], r["kind"]) for r in refuted])
+' "$pb_neg_json" || fail "phaseB_neg validation failed: $pb_neg_json"
+pass "phaseB_neg (23/23 dependent-type soundness negatives refuted)"
+
 echo "ALL VERIFY TESTS PASSED!"

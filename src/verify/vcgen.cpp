@@ -413,6 +413,12 @@ struct VcGenerator {
 			ExprPtr fval = make_struct_get(val, fd.name, fd.type);
 			if (fd.refinement) {
 				VarEnv fenv = base_env;
+				for (size_t j = 0; j < i; j++) {
+					const FieldDef &prev = sd->fields[j];
+					if (!prev.name.empty()) {
+						fenv[prev.name] = make_struct_get(val, prev.name, prev.type);
+					}
+				}
 				fenv["it"] = fval;
 				if (!fd.name.empty()) fenv[fd.name] = fval;
 				out->push_back(subst_expr(fd.refinement, fenv, old_env));
@@ -495,6 +501,56 @@ struct VcGenerator {
 				tag->args.push_back(val);
 				ExprPtr lim = make_bv(0, (uint64_t)ud->variants.size(), 32, false);
 				st->add_assume(make_binary(BOP_ULT, tag, lim, Type::make_bool()));
+				for (size_t vi = 0; vi < ud->variants.size(); vi++) {
+					const Type &vt = ud->variants[vi];
+					if (vt.kind == TY_UNIT) continue;
+					ExprPtr vref = (vi < ud->variant_refinements.size()) ? ud->variant_refinements[vi] : nullptr;
+					std::unordered_set<std::string> vis;
+					bool has_struct_inv = type_has_user_invariants(vt, &vis);
+					if (!vref && !has_struct_inv) continue;
+					ExprPtr payload = std::make_shared<Expr>();
+					payload->kind = EX_UNION_GET;
+					payload->type = vt;
+					payload->union_tag = (int)vi;
+					payload->args.push_back(val);
+					ExprPtr tag_eq = make_binary(BOP_EQ, tag, make_bv(0, (uint64_t)vi, 32, false), Type::make_bool());
+					if (vref) {
+						VarEnv venv = st->var_env;
+						venv["it"] = payload;
+						st->add_assume(make_binary(BOP_IMPLIES, tag_eq, subst_expr(vref, venv, old_env), Type::make_bool()));
+					}
+					if (has_struct_inv && unwrap_ref(vt).kind == TY_STRUCT) {
+						std::vector<ExprPtr> sinvs;
+						collect_struct_invariants(payload, vt, st->var_env, &sinvs, 0);
+						for (size_t si = 0; si < sinvs.size(); si++) {
+							st->add_assume(make_binary(BOP_IMPLIES, tag_eq, sinvs[si], Type::make_bool()));
+						}
+					}
+				}
+			}
+			break;
+		}
+		case TY_FIXED_ARRAY: {
+			if (t.elem && unwrap_ref(*t.elem).kind == TY_STRUCT && t.array_len > 0) {
+				std::string qname = "__fi_" + std::to_string(++fresh_counter);
+				ExprPtr qvar = make_var(qname, Type::make_bv(64, true));
+				ExprPtr elem_val = make_slice_get(val, qvar, *t.elem);
+				std::vector<ExprPtr> elem_invs;
+				collect_struct_invariants(elem_val, *t.elem, st->var_env, &elem_invs, 0);
+				if (!elem_invs.empty()) {
+					ExprPtr body = conjoin_all(elem_invs);
+					ExprPtr q = std::make_shared<Expr>();
+					q->kind = EX_FORALL;
+					q->type = Type::make_bool();
+					q->binder = qname;
+					q->binder_type = Type::make_bv(64, true);
+					q->is_range_quant = true;
+					q->range_inclusive = false;
+					q->args.push_back(make_bv(0, 0, 64, true));
+					q->args.push_back(make_bv(0, t.array_len, 64, true));
+					q->args.push_back(body);
+					st->add_assume(q);
+				}
 			}
 			break;
 		}
@@ -506,7 +562,6 @@ struct VcGenerator {
 		case TY_BOOL:
 		case TY_BV:
 		case TY_MATH_INT:
-		case TY_FIXED_ARRAY:
 		case TY_BIT_SET:
 		case TY_FLOAT:
 		case TY_REF:
@@ -559,12 +614,18 @@ struct VcGenerator {
 			ExprPtr fval = make_struct_get(val, fd.name, fd.type);
 			if (fd.refinement) {
 				VarEnv fenv = st->var_env;
+				for (size_t j = 0; j < i; j++) {
+					const FieldDef &prev = sd->fields[j];
+					if (!prev.name.empty()) {
+						fenv[prev.name] = make_struct_get(val, prev.name, prev.type);
+					}
+				}
 				fenv["it"] = fval;
 				if (!fd.name.empty()) fenv[fd.name] = fval;
 				st->add_assume(subst_expr(fd.refinement, fenv, old_env));
 			}
 			const Type &ft = unwrap_ref(fd.type);
-			if (ft.kind == TY_STRUCT || ft.kind == TY_SLICE || ft.kind == TY_DYN_ARRAY) {
+			if (ft.kind == TY_STRUCT || ft.kind == TY_SLICE || ft.kind == TY_DYN_ARRAY || ft.kind == TY_FIXED_ARRAY || ft.kind == TY_UNION) {
 				assume_type_invariants(st, fval, ft, depth + 1);
 			}
 		}
@@ -603,6 +664,12 @@ struct VcGenerator {
 			ExprPtr fval = make_struct_get(val, fd.name, fd.type, pos);
 			if (fd.refinement) {
 				VarEnv fenv = st.var_env;
+				for (size_t j = 0; j < i; j++) {
+					const FieldDef &prev = sd->fields[j];
+					if (!prev.name.empty()) {
+						fenv[prev.name] = make_struct_get(val, prev.name, prev.type, pos);
+					}
+				}
 				fenv["it"] = fval;
 				if (!fd.name.empty()) fenv[fd.name] = fval;
 				ExprPtr goal = subst_expr(fd.refinement, fenv, old_env);
@@ -1611,6 +1678,14 @@ struct VcGenerator {
 			st.var_env[p.name] = pv;
 			st.var_types[p.name] = p.type;
 			old_env[p.name] = pv;
+			if (p.type.kind == TY_REF) {
+				std::string pnil = p.name + "$is_nil";
+				declare_var(pnil, Type::make_bool());
+				ExprPtr nv = make_var(pnil, Type::make_bool(), fn.pos);
+				st.var_env[pnil] = nv;
+				st.var_types[pnil] = Type::make_bool();
+				old_env[pnil] = nv;
+			}
 		}
 
 		for (size_t i = 0; i < fn.returns.size(); i++) {

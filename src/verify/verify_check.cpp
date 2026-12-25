@@ -213,7 +213,119 @@ gb_internal void verify_check_int_clause_expr(CheckerContext *ctx, Ast *expr, ch
 	}
 }
 
-gb_internal void verify_check_attach_type_refinement(CheckerContext *c, Ast *type_node, Type *t) {
+gb_internal Entity *verify_scope_lookup_str(Scope *s, String name) {
+	if (s == nullptr || name.len == 0) return nullptr;
+	u32 hash = 0;
+	InternedString interned = string_interner_insert(name, 0, &hash);
+	return scope_lookup(s, interned, hash);
+}
+
+gb_internal bool verify_is_in_proc_sig(CheckerContext *c) {
+	return c != nullptr && c->scope != nullptr && (c->scope->flags & ScopeFlag_Proc) != 0 && c->curr_proc_decl == nullptr;
+}
+
+gb_internal bool verify_is_in_struct_fields(CheckerContext *c) {
+	return c != nullptr && c->scope != nullptr && c->scope->node != nullptr && c->scope->node->kind == Ast_StructType;
+}
+
+gb_internal bool verify_expr_calls_slice_proc(CheckerContext *c, Ast *node, String binder_name, Type *elem_t) {
+	if (c == nullptr || node == nullptr || c->scope == nullptr) return false;
+	VerifyExprNode *vn = verify_get_ast_expr(node);
+	if (vn != nullptr) {
+		return verify_expr_calls_slice_proc(c, vn->arg0, binder_name, elem_t) ||
+		       verify_expr_calls_slice_proc(c, vn->arg1, binder_name, elem_t);
+	}
+	switch (node->kind) {
+	case Ast_ParenExpr:
+		return verify_expr_calls_slice_proc(c, node->ParenExpr.expr, binder_name, elem_t);
+	case Ast_UnaryExpr:
+		return verify_expr_calls_slice_proc(c, node->UnaryExpr.expr, binder_name, elem_t);
+	case Ast_BinaryExpr:
+		return verify_expr_calls_slice_proc(c, node->BinaryExpr.left, binder_name, elem_t) ||
+		       verify_expr_calls_slice_proc(c, node->BinaryExpr.right, binder_name, elem_t);
+	case Ast_CallExpr: {
+		Ast *p = unparen_expr(node->CallExpr.proc);
+		Entity *pe = nullptr;
+		if (p != nullptr && p->kind == Ast_Ident) {
+			pe = verify_scope_lookup_str(c->scope, p->Ident.token.string);
+		} else if (p != nullptr && p->kind == Ast_SelectorExpr && p->SelectorExpr.expr != nullptr &&
+		           p->SelectorExpr.selector != nullptr && p->SelectorExpr.selector->kind == Ast_Ident) {
+			Ast *lhs = unparen_expr(p->SelectorExpr.expr);
+			if (lhs != nullptr && lhs->kind == Ast_Ident) {
+				Entity *imp = verify_scope_lookup_str(c->scope, lhs->Ident.token.string);
+				if (imp != nullptr && imp->kind == Entity_ImportName && imp->ImportName.scope != nullptr) {
+					pe = verify_scope_lookup_str(imp->ImportName.scope, p->SelectorExpr.selector->Ident.token.string);
+				}
+			}
+		}
+		if (pe != nullptr && pe->kind == Entity_Procedure) {
+			Type *pt = pe->type != nullptr ? base_type(pe->type) : nullptr;
+			if (pt != nullptr && pt->kind == Type_Proc && pt->Proc.params != nullptr) {
+				for (isize ai = 0; ai < node->CallExpr.args.count && ai < pt->Proc.params->Tuple.variables.count; ai++) {
+					Ast *arg = unparen_expr(node->CallExpr.args[ai]);
+					if (arg != nullptr && arg->kind == Ast_Ident && arg->Ident.token.string == binder_name) {
+						Type *want = base_type(pt->Proc.params->Tuple.variables[ai]->type);
+						Type *ebt = elem_t != nullptr ? base_type(elem_t) : nullptr;
+						if (want != nullptr &&
+						    (want->kind == Type_Slice || want->kind == Type_DynamicArray || want->kind == Type_Array) &&
+						    (ebt == nullptr || ebt->kind != want->kind)) {
+							return true;
+						}
+					}
+				}
+			} else if (pe->decl_info != nullptr && pe->decl_info->proc_lit != nullptr &&
+			           pe->decl_info->proc_lit->kind == Ast_ProcLit &&
+			           pe->decl_info->proc_lit->ProcLit.type != nullptr &&
+			           pe->decl_info->proc_lit->ProcLit.type->kind == Ast_ProcType &&
+			           pe->decl_info->proc_lit->ProcLit.type->ProcType.params != nullptr) {
+				Ast *fl = pe->decl_info->proc_lit->ProcLit.type->ProcType.params;
+				isize pi = 0;
+				for (Ast *fld : fl->FieldList.list) {
+					if (fld == nullptr || fld->kind != Ast_Field) continue;
+					isize n = fld->Field.names.count > 0 ? fld->Field.names.count : 1;
+					Ast *ft = fld->Field.type != nullptr ? unparen_expr(fld->Field.type) : nullptr;
+					for (isize k = 0; k < n; k++, pi++) {
+						if (pi < node->CallExpr.args.count && ft != nullptr) {
+							Ast *arg = unparen_expr(node->CallExpr.args[pi]);
+							if (arg != nullptr && arg->kind == Ast_Ident && arg->Ident.token.string == binder_name) {
+								Type *ebt = elem_t != nullptr ? base_type(elem_t) : nullptr;
+								if ((ft->kind == Ast_ArrayType || ft->kind == Ast_DynamicArrayType) &&
+								    (ebt == nullptr || (ebt->kind != Type_Slice && ebt->kind != Type_DynamicArray && ebt->kind != Type_Array))) {
+									return true;
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		for (Ast *arg : node->CallExpr.args) {
+			if (verify_expr_calls_slice_proc(c, arg, binder_name, elem_t)) return true;
+		}
+		return false;
+	}
+	}
+	return false;
+}
+
+gb_internal bool verify_maybe_hoist_call_to_slice(CheckerContext *c, Ast *elem_node, Type *elem_t) {
+	Ast *arr = verify_get_slice_parent(elem_node);
+	if (arr == nullptr) return false;
+	VerifyClauseList *ecl = verify_get_ast_clauses(elem_node);
+	if (ecl == nullptr) return false;
+	for (VerifyClause const &item : ecl->items) {
+		if (item.kind != VerifyClause_Refine) continue;
+		String binder_name = item.binder.kind == Token_Ident ? item.binder.string : str_lit("it");
+		if (verify_expr_calls_slice_proc(c, item.expr, binder_name, elem_t)) {
+			verify_set_ast_clauses(elem_node, nullptr);
+			verify_set_ast_clauses(arr, ecl);
+			return true;
+		}
+	}
+	return false;
+}
+
+gb_internal void verify_check_type_refinement_in_ctx(CheckerContext *c, Ast *type_node, Type *t, Token extra_binder) {
 	if (c == nullptr || type_node == nullptr || t == nullptr || t == t_invalid) {
 		return;
 	}
@@ -246,6 +358,10 @@ gb_internal void verify_check_attach_type_refinement(CheckerContext *c, Ast *typ
 			binder_tok.pos = item.token.pos;
 		}
 		verify_insert_binder(rscope, binder_tok, t);
+		if (extra_binder.kind == Token_Ident && extra_binder.string.len > 0 &&
+		    extra_binder.string != "_" && extra_binder.string != binder_tok.string) {
+			verify_insert_binder(rscope, extra_binder, t);
+		}
 
 		DeclInfo dummy = {};
 		verify_init_isolated_decl(&dummy, rscope);
@@ -256,6 +372,23 @@ gb_internal void verify_check_attach_type_refinement(CheckerContext *c, Ast *typ
 		verify_check_bool_clause_expr(&rctx, item.expr, "type refinement", true);
 		verify_destroy_isolated_decl(&dummy);
 	}
+}
+
+gb_internal void verify_check_attach_type_refinement(CheckerContext *c, Ast *type_node, Type *t) {
+	if (c == nullptr || type_node == nullptr || t == nullptr || t == t_invalid) {
+		return;
+	}
+	if (type_node->kind == Ast_StructType) {
+		return;
+	}
+	if (verify_maybe_hoist_call_to_slice(c, type_node, t)) {
+		return;
+	}
+	if (verify_is_in_proc_sig(c) || verify_is_in_struct_fields(c)) {
+		return;
+	}
+	Token no_extra = {};
+	verify_check_type_refinement_in_ctx(c, type_node, t, no_extra);
 }
 
 gb_internal void verify_check_attach_dep_type(CheckerContext *c, Ast *type_node, Type *t) {
@@ -278,13 +411,16 @@ gb_internal void verify_check_attach_dep_type(CheckerContext *c, Ast *type_node,
 	map_set(&global_verify_state.ast_refinement_checked, type_node, true);
 	mutex_unlock(&global_verify_state.mutex);
 
+	bool any_untyped_param = dt->is_type_parametric;
 	for (isize i = 0; i < dt->params.count; i++) {
 		if (dt->params[i].type_expr != nullptr) {
 			dt->params[i].checked_type = check_type(c, dt->params[i].type_expr);
+		} else {
+			any_untyped_param = true;
 		}
 	}
 
-	if (dt->clauses == nullptr) {
+	if (dt->clauses == nullptr || any_untyped_param) {
 		return;
 	}
 
@@ -318,13 +454,6 @@ gb_internal void verify_check_attach_dep_type(CheckerContext *c, Ast *type_node,
 	}
 }
 
-gb_internal Entity *verify_scope_lookup_str(Scope *s, String name) {
-	if (s == nullptr || name.len == 0) return nullptr;
-	u32 hash = 0;
-	InternedString interned = string_interner_insert(name, 0, &hash);
-	return scope_lookup(s, interned, hash);
-}
-
 gb_internal Entity *verify_lookup_type_entity_quiet(CheckerContext *c, Ast *expr) {
 	Ast *u = unparen_expr(expr);
 	if (u == nullptr || c == nullptr || c->scope == nullptr) {
@@ -353,6 +482,51 @@ gb_internal Entity *verify_lookup_type_entity_quiet(CheckerContext *c, Ast *expr
 	return nullptr;
 }
 
+gb_internal Ast *verify_subst_type_ast_rec(Ast *node, AstFile *f, Array<VerifyDepParam> const &params, Array<Ast *> const &args) {
+	if (node == nullptr) return nullptr;
+	if (node->kind == Ast_Ident) {
+		for (isize i = 0; i < params.count && i < args.count; i++) {
+			if (params[i].is_type_param && node->Ident.token.string == params[i].name.string) {
+				return clone_ast(args[i], f);
+			}
+		}
+	}
+	Ast *n = clone_ast(node, f);
+	if (n == nullptr) return nullptr;
+	switch (n->kind) {
+	case Ast_ParenExpr:
+		n->ParenExpr.expr = verify_subst_type_ast_rec(node->ParenExpr.expr, f, params, args);
+		break;
+	case Ast_PointerType:
+		n->PointerType.type = verify_subst_type_ast_rec(node->PointerType.type, f, params, args);
+		break;
+	case Ast_MultiPointerType:
+		n->MultiPointerType.type = verify_subst_type_ast_rec(node->MultiPointerType.type, f, params, args);
+		break;
+	case Ast_ArrayType:
+		n->ArrayType.count = verify_subst_type_ast_rec(node->ArrayType.count, f, params, args);
+		n->ArrayType.elem = verify_subst_type_ast_rec(node->ArrayType.elem, f, params, args);
+		break;
+	case Ast_DynamicArrayType:
+		n->DynamicArrayType.elem = verify_subst_type_ast_rec(node->DynamicArrayType.elem, f, params, args);
+		break;
+	case Ast_MapType:
+		n->MapType.key = verify_subst_type_ast_rec(node->MapType.key, f, params, args);
+		n->MapType.value = verify_subst_type_ast_rec(node->MapType.value, f, params, args);
+		break;
+	case Ast_DistinctType:
+		n->DistinctType.type = verify_subst_type_ast_rec(node->DistinctType.type, f, params, args);
+		break;
+	case Ast_CallExpr:
+		n->CallExpr.proc = verify_subst_type_ast_rec(node->CallExpr.proc, f, params, args);
+		for (isize i = 0; i < node->CallExpr.args.count; i++) {
+			n->CallExpr.args[i] = verify_subst_type_ast_rec(node->CallExpr.args[i], f, params, args);
+		}
+		break;
+	}
+	return n;
+}
+
 gb_internal void verify_check_dep_type_inst_args(CheckerContext *ctx, Ast *call_node, VerifyDepTypeInst *inst) {
 	if (ctx == nullptr || inst == nullptr || inst->dep_type == nullptr || inst->args_checked) {
 		return;
@@ -364,12 +538,24 @@ gb_internal void verify_check_dep_type_inst_args(CheckerContext *ctx, Ast *call_
 		      LIT(inst->type_entity->token.string), dt->params.count, inst->args.count);
 		return;
 	}
+	array_init(&inst->arg_types, permanent_allocator(), inst->args.count);
+	bool need_inst_clause_check = dt->is_type_parametric;
 	for (isize i = 0; i < inst->args.count; i++) {
+		inst->arg_types[i] = nullptr;
+		if (dt->params[i].is_type_param) {
+			continue;
+		}
+		if (dt->params[i].type_expr == nullptr) {
+			need_inst_clause_check = true;
+		}
 		Ast *arg = inst->args[i];
 		if (arg == nullptr) continue;
 		Operand o = {};
 		check_expr_base(ctx, &o, arg, dt->params[i].checked_type);
 		verify_check_purity_expr(arg);
+		if (o.mode != Addressing_Invalid && o.type != nullptr) {
+			inst->arg_types[i] = o.type;
+		}
 		if (o.mode != Addressing_Invalid && o.type != nullptr && dt->params[i].checked_type != nullptr &&
 		    dt->params[i].checked_type != t_invalid) {
 			Type *want = dt->params[i].checked_type;
@@ -386,6 +572,50 @@ gb_internal void verify_check_dep_type_inst_args(CheckerContext *ctx, Ast *call_
 				}
 			}
 		}
+	}
+
+	if (need_inst_clause_check && dt->clauses != nullptr && inst->resolved_type != nullptr && inst->resolved_type != t_invalid) {
+		AstFile *clone_file = dt->decl_file != nullptr ? dt->decl_file : ctx->file;
+		VerifyClauseList *icl = permanent_alloc_item<VerifyClauseList>();
+		array_init(&icl->items, permanent_allocator(), 0, dt->clauses->items.count);
+		Scope *base_scope = (inst->type_entity != nullptr && inst->type_entity->scope != nullptr)
+			? inst->type_entity->scope
+			: ctx->scope;
+
+		for (VerifyClause const &src_item : dt->clauses->items) {
+			if (src_item.kind != VerifyClause_Refine || src_item.expr == nullptr) continue;
+			VerifyClause citem = src_item;
+			citem.expr = clone_ast(src_item.expr, clone_file);
+			array_add(&icl->items, citem);
+
+			Scope *rscope = verify_make_temp_scope(base_scope);
+			Token binder_tok = citem.binder;
+			if (binder_tok.kind != Token_Ident) {
+				binder_tok.kind = Token_Ident;
+				binder_tok.string = str_lit("it");
+				binder_tok.pos = citem.token.pos;
+			}
+			verify_insert_binder(rscope, binder_tok, inst->resolved_type);
+			for (isize pi = 0; pi < dt->params.count; pi++) {
+				if (dt->params[pi].is_type_param) continue;
+				Type *pt = (pi < inst->arg_types.count && inst->arg_types[pi] != nullptr)
+					? inst->arg_types[pi]
+					: dt->params[pi].checked_type;
+				if (pt != nullptr && pt != t_invalid) {
+					verify_insert_binder(rscope, dt->params[pi].name, pt);
+				}
+			}
+
+			DeclInfo dummy = {};
+			verify_init_isolated_decl(&dummy, rscope);
+			CheckerContext rctx = *ctx;
+			rctx.scope = rscope;
+			rctx.decl = &dummy;
+			rctx.curr_proc_decl = nullptr;
+			verify_check_bool_clause_expr(&rctx, citem.expr, "dependent type refinement", true);
+			verify_destroy_isolated_decl(&dummy);
+		}
+		inst->inst_clauses = icl;
 	}
 }
 
@@ -427,26 +657,113 @@ gb_internal bool verify_check_dep_type_inst(CheckerContext *c, Ast *call_node, T
 		verify_set_ast_dep_type_inst(call_node, inst);
 	}
 
-	*type_out = ent->type;
-	set_base_type(named_type, *type_out);
+	if (dt->is_type_parametric && dt->rhs_template != nullptr) {
+		if (inst->args.count != dt->params.count) {
+			error(call_node, "Dependent type '%.*s' expects %td arguments, got %td",
+			      LIT(ent->token.string), dt->params.count, inst->args.count);
+			*type_out = t_invalid;
+			return true;
+		}
+		if (inst->resolved_type_ast == nullptr) {
+			Ast *subst_ast = verify_subst_type_ast_rec(dt->rhs_template, c->file, dt->params, inst->args);
+			if (subst_ast != nullptr) {
+				verify_set_ast_clauses(subst_ast, nullptr);
+			}
+			inst->resolved_type_ast = subst_ast;
+		}
+		Type *rt = inst->resolved_type;
+		if (rt == nullptr) {
+			rt = check_type_expr(c, inst->resolved_type_ast, named_type);
+			inst->resolved_type = rt;
+		}
+		*type_out = rt != nullptr ? rt : t_invalid;
+		set_base_type(named_type, *type_out);
+	} else {
+		inst->resolved_type = ent->type;
+		*type_out = ent->type;
+		set_base_type(named_type, *type_out);
+	}
 
-	bool in_proc_sig = (c->scope != nullptr && (c->scope->flags & ScopeFlag_Proc) != 0 && c->curr_proc_decl == nullptr);
-	if (!in_proc_sig) {
+	if (!verify_is_in_proc_sig(c) && !verify_is_in_struct_fields(c)) {
 		verify_check_dep_type_inst_args(c, call_node, inst);
 	}
 	return true;
 }
 
-gb_internal void verify_check_field_list_dep_types(CheckerContext *ctx, Ast *field_list) {
+gb_internal void verify_check_type_ast_deferred(CheckerContext *ctx, Ast *type_ast, Type *t, Token extra_binder) {
+	if (ctx == nullptr || type_ast == nullptr || t == nullptr || t == t_invalid) {
+		return;
+	}
+	Ast *u = unparen_expr(type_ast);
+	if (u == nullptr) return;
+	VerifyDepTypeInst *inst = verify_get_ast_dep_type_inst(u);
+	if (inst != nullptr) {
+		verify_check_dep_type_inst_args(ctx, u, inst);
+		if (inst->resolved_type_ast != nullptr && inst->resolved_type != nullptr) {
+			Token no_extra = {};
+			verify_check_type_ast_deferred(ctx, inst->resolved_type_ast, inst->resolved_type, no_extra);
+		}
+	}
+	if (verify_get_ast_clauses(u) != nullptr) {
+		verify_check_type_refinement_in_ctx(ctx, u, t, extra_binder);
+	}
+	Type *bt = base_type(t);
+	Token no_extra = {};
+	if (u->kind == Ast_ArrayType && u->ArrayType.elem != nullptr && bt != nullptr) {
+		Type *et = bt->kind == Type_Slice ? bt->Slice.elem : (bt->kind == Type_Array ? bt->Array.elem : nullptr);
+		if (et != nullptr) {
+			if (verify_maybe_hoist_call_to_slice(ctx, u->ArrayType.elem, et)) {
+				verify_check_type_refinement_in_ctx(ctx, u, t, extra_binder);
+			} else {
+				verify_check_type_ast_deferred(ctx, u->ArrayType.elem, et, no_extra);
+			}
+		}
+	} else if (u->kind == Ast_DynamicArrayType && u->DynamicArrayType.elem != nullptr && bt != nullptr && bt->kind == Type_DynamicArray) {
+		if (verify_maybe_hoist_call_to_slice(ctx, u->DynamicArrayType.elem, bt->DynamicArray.elem)) {
+			verify_check_type_refinement_in_ctx(ctx, u, t, extra_binder);
+		} else {
+			verify_check_type_ast_deferred(ctx, u->DynamicArrayType.elem, bt->DynamicArray.elem, no_extra);
+		}
+	} else if (u->kind == Ast_PointerType && u->PointerType.type != nullptr && bt != nullptr && bt->kind == Type_Pointer) {
+		verify_check_type_ast_deferred(ctx, u->PointerType.type, bt->Pointer.elem, no_extra);
+	} else if (u->kind == Ast_MapType && bt != nullptr && bt->kind == Type_Map) {
+		if (u->MapType.key != nullptr) verify_check_type_ast_deferred(ctx, u->MapType.key, bt->Map.key, no_extra);
+		if (u->MapType.value != nullptr) verify_check_type_ast_deferred(ctx, u->MapType.value, bt->Map.value, no_extra);
+	}
+}
+
+gb_internal bool verify_type_ast_has_deferred_checks(Ast *type_ast) {
+	if (type_ast == nullptr) return false;
+	Ast *u = unparen_expr(type_ast);
+	if (u == nullptr) return false;
+	if (verify_get_ast_dep_type_inst(u) != nullptr || verify_get_ast_clauses(u) != nullptr) {
+		return true;
+	}
+	if (u->kind == Ast_ArrayType) return verify_type_ast_has_deferred_checks(u->ArrayType.elem);
+	if (u->kind == Ast_DynamicArrayType) return verify_type_ast_has_deferred_checks(u->DynamicArrayType.elem);
+	if (u->kind == Ast_PointerType) return verify_type_ast_has_deferred_checks(u->PointerType.type);
+	if (u->kind == Ast_MapType) {
+		return verify_type_ast_has_deferred_checks(u->MapType.key) ||
+		       verify_type_ast_has_deferred_checks(u->MapType.value);
+	}
+	return false;
+}
+
+gb_internal void verify_check_field_list_types(CheckerContext *ctx, Ast *field_list, Type *tuple_type) {
 	if (ctx == nullptr || field_list == nullptr || field_list->kind != Ast_FieldList) {
 		return;
 	}
+	isize var_idx = 0;
 	for (Ast *fld : field_list->FieldList.list) {
-		if (fld == nullptr || fld->kind != Ast_Field || fld->Field.type == nullptr) continue;
-		Ast *ft = unparen_expr(fld->Field.type);
-		VerifyDepTypeInst *inst = verify_get_ast_dep_type_inst(ft);
-		if (inst != nullptr) {
-			verify_check_dep_type_inst_args(ctx, ft, inst);
+		if (fld == nullptr || fld->kind != Ast_Field) continue;
+		isize count = fld->Field.names.count > 0 ? fld->Field.names.count : 1;
+		for (isize k = 0; k < count; k++) {
+			Entity *ve = (tuple_type != nullptr && tuple_type->kind == Type_Tuple && var_idx < tuple_type->Tuple.variables.count)
+				? tuple_type->Tuple.variables[var_idx]
+				: nullptr;
+			var_idx++;
+			if (fld->Field.type == nullptr || ve == nullptr) continue;
+			verify_check_type_ast_deferred(ctx, fld->Field.type, ve->type, ve->token);
 		}
 	}
 }
@@ -455,6 +772,37 @@ gb_internal void verify_check_struct_clauses(CheckerContext *c, Ast *struct_node
 	if (c == nullptr || struct_node == nullptr || t == nullptr || t == t_invalid) {
 		return;
 	}
+	Scope *parent_scope = c->scope != nullptr && c->scope->parent != nullptr ? c->scope->parent : c->scope;
+
+	if (struct_node->kind == Ast_StructType && t->kind == Type_Struct && !t->Struct.is_polymorphic) {
+		Scope *fscope = verify_make_temp_scope(parent_scope);
+		DeclInfo fdummy = {};
+		verify_init_isolated_decl(&fdummy, fscope);
+		CheckerContext fctx = *c;
+		fctx.scope = fscope;
+		fctx.decl = &fdummy;
+		fctx.curr_proc_decl = nullptr;
+
+		isize field_idx = 0;
+		for (Ast *af : struct_node->StructType.fields) {
+			if (af == nullptr || af->kind != Ast_Field) continue;
+			isize n = af->Field.names.count > 0 ? af->Field.names.count : 1;
+			for (isize k = 0; k < n; k++) {
+				Entity *fe = field_idx < t->Struct.fields.count ? t->Struct.fields[field_idx] : nullptr;
+				field_idx++;
+				if (fe == nullptr) continue;
+				if (af->Field.type != nullptr) {
+					Token no_extra = {};
+					verify_check_type_ast_deferred(&fctx, af->Field.type, fe->type, no_extra);
+				}
+				if (fe->kind == Entity_Variable && fe->token.kind == Token_Ident && fe->token.string.len > 0) {
+					verify_insert_binder(fscope, fe->token, fe->type);
+				}
+			}
+		}
+		verify_destroy_isolated_decl(&fdummy);
+	}
+
 	VerifyClauseList *cl = verify_get_ast_clauses(struct_node);
 	if (cl == nullptr) {
 		return;
@@ -465,7 +813,6 @@ gb_internal void verify_check_struct_clauses(CheckerContext *c, Ast *struct_node
 		if (item.kind != VerifyClause_Refine && item.kind != VerifyClause_Inv) {
 			continue;
 		}
-		Scope *parent_scope = c->scope != nullptr && c->scope->parent != nullptr ? c->scope->parent : c->scope;
 		Scope *sscope = verify_make_temp_scope(parent_scope);
 		bool has_it_field = false;
 		if (t->kind == Type_Struct) {
@@ -552,7 +899,7 @@ gb_internal void verify_check_proc_clauses(CheckerContext *c, Entity *e, Ast *pr
 			if (fl == nullptr || fl->kind != Ast_FieldList) return;
 			for (Ast *fld : fl->FieldList.list) {
 				if (fld != nullptr && fld->kind == Ast_Field && fld->Field.type != nullptr) {
-					if (verify_get_ast_dep_type_inst(unparen_expr(fld->Field.type)) != nullptr) {
+					if (verify_type_ast_has_deferred_checks(fld->Field.type)) {
 						has_dep_types = true;
 					}
 				}
@@ -587,8 +934,8 @@ gb_internal void verify_check_proc_clauses(CheckerContext *c, Entity *e, Ast *pr
 
 	if (has_dep_types) {
 		Ast *pt = proc_lit->ProcLit.type;
-		verify_check_field_list_dep_types(&pre_ctx, pt->ProcType.params);
-		verify_check_field_list_dep_types(&post_ctx, pt->ProcType.results);
+		verify_check_field_list_types(&pre_ctx, pt->ProcType.params, proc_type->Proc.params);
+		verify_check_field_list_types(&post_ctx, pt->ProcType.results, proc_type->Proc.results);
 	}
 
 	if (cl != nullptr) {

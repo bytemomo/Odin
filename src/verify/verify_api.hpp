@@ -53,18 +53,26 @@ struct VerifyDepParam {
 	Token name;
 	Ast * type_expr;
 	Type *checked_type;
+	bool  is_type_param;
 };
 
 struct VerifyDepType {
 	Array<VerifyDepParam> params;
 	VerifyClauseList *    clauses;
+	Ast *                 rhs_template;
+	AstFile *             decl_file;
+	bool                  is_type_parametric;
 };
 
 struct VerifyDepTypeInst {
-	VerifyDepType *dep_type;
-	Entity *       type_entity;
-	Array<Ast *>   args;
-	bool           args_checked;
+	VerifyDepType *   dep_type;
+	Entity *          type_entity;
+	Array<Ast *>      args;
+	Array<Type *>     arg_types;
+	VerifyClauseList *inst_clauses;
+	Ast *             resolved_type_ast;
+	Type *            resolved_type;
+	bool              args_checked;
 };
 
 enum VerifyExprKind : u8 {
@@ -132,6 +140,7 @@ struct VerifyState {
 	PtrMap<Ast *, VerifyDepTypeInst *>   ast_dep_type_insts;
 	PtrMap<Ast *, bool>                  ast_refinement_checked;
 	PtrMap<Ast *, bool>                  ast_math_int;
+	PtrMap<Ast *, Ast *>                 ast_slice_parent;
 	bool                                 initialized;
 };
 
@@ -176,6 +185,10 @@ gb_internal Ast *verify_try_parse_implies(AstFile *f, Ast *lhs);
 gb_internal bool verify_is_type_refinement_start(AstFile *f);
 gb_internal bool verify_is_assert_expr_form(AstFile *f);
 gb_internal bool verify_clause_list_targets_slice(VerifyClauseList *cl, Ast *elem);
+gb_internal void verify_hoist_pointer_refinement(Ast *ptr, Ast *elem);
+gb_internal void verify_register_slice_parent(Ast *arr, Ast *elem);
+gb_internal Ast *verify_get_slice_parent(Ast *elem);
+gb_internal void verify_rewrite_parametric_type_decl(AstFile *f, Ast **lhs_name, Ast **rhs_val);
 gb_internal bool verify_discover_tree_packages(String root_dir, String *init_out, Array<String> *extra_out);
 
 gb_internal void verify_check_attach_type_refinement(CheckerContext *c, Ast *type_node, Type *t);

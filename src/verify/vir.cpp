@@ -505,6 +505,9 @@ static void canon_union_def(const UnionDef &ud, std::string *out) {
 	out->push_back('[');
 	for (size_t i = 0; i < ud.variants.size(); i++) {
 		canon_type(ud.variants[i], out);
+		if (i < ud.variant_refinements.size()) {
+			canon_expr(ud.variant_refinements[i], out);
+		}
 	}
 	out->append("])");
 }

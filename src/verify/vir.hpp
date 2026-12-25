@@ -496,6 +496,7 @@ struct EnumDef {
 struct UnionDef {
 	std::string           name;
 	std::vector<Type>     variants;
+	std::vector<ExprPtr>  variant_refinements;
 };
 
 struct Func {

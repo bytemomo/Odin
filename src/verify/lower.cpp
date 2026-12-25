@@ -686,6 +686,8 @@ struct FuncCtx {
 	std::unordered_map<std::string, Type>         local_vars;
 	std::unordered_map<std::string, ::Type *>     local_odin_types;
 	std::unordered_map<std::string, ExprPtr>      local_refinements;
+	std::unordered_map<std::string, ExprPtr>      local_elem_refinements;
+	std::unordered_map<std::string, ExprPtr>      local_key_refinements;
 	std::unordered_map<std::string, ExprPtr>      local_const_bindings;
 	std::unordered_map<std::string, PtrArgTarget> ptr_aliases;
 	std::unordered_map<std::string, std::string>  raw_slice_views;
@@ -1142,6 +1144,8 @@ struct Lowerer {
 		}
 
 		std::vector<FieldDef> fields;
+		FuncCtx struct_ctx;
+		struct_ctx.in_contract = true;
 		for (isize i = 0; i < struct_t->Struct.fields.count; i++) {
 			::Entity *fe = struct_t->Struct.fields[i];
 			if (fe == nullptr) continue;
@@ -1151,9 +1155,13 @@ struct Lowerer {
 			fd.is_ghost = ::verify_is_ghost_entity(fe);
 			::Ast *ft_ast = (size_t)i < field_type_asts.size() ? field_type_asts[(size_t)i] : nullptr;
 			std::vector<ExprPtr> refs;
-			extract_type_and_ast_refinements(fe->type, ft_ast, "it", fd.type, &refs);
+			extract_type_and_ast_refinements(fe->type, ft_ast, "it", fd.type, &refs, &struct_ctx);
 			for (size_t r = 0; r < refs.size(); r++) {
 				fd.refinement = conjoin(fd.refinement, refs[r], pos);
+			}
+			if (!fd.name.empty()) {
+				struct_ctx.local_vars[fd.name] = fd.type;
+				struct_ctx.local_odin_types[fd.name] = fe->type;
 			}
 			fields.push_back(std::move(fd));
 		}
@@ -1309,13 +1317,28 @@ struct Lowerer {
 		prog->union_index[uname] = idx;
 
 		std::vector<Type> variants;
+		std::vector<ExprPtr> variant_refs;
 		if (union_t->Union.kind != ::UnionType_no_nil) {
 			variants.push_back(Type::make_unit());
+			variant_refs.push_back(nullptr);
 		}
 		for (isize i = 0; i < union_t->Union.variants.count; i++) {
-			variants.push_back(lower_type(union_t->Union.variants[i], pos));
+			Type vt = lower_type(union_t->Union.variants[i], pos);
+			variants.push_back(vt);
+			::Ast *var_ast = (union_t->Union.node != nullptr && union_t->Union.node->kind == ::Ast_UnionType &&
+			                  i < union_t->Union.node->UnionType.variants.count)
+				? union_t->Union.node->UnionType.variants[i]
+				: nullptr;
+			std::vector<ExprPtr> refs;
+			extract_type_and_ast_refinements(union_t->Union.variants[i], var_ast, "it", vt, &refs);
+			ExprPtr vref;
+			for (size_t r = 0; r < refs.size(); r++) {
+				vref = conjoin(vref, refs[r], pos);
+			}
+			variant_refs.push_back(vref);
 		}
 		prog->unions[idx].variants = std::move(variants);
+		prog->unions[idx].variant_refinements = std::move(variant_refs);
 		return vir_t;
 	}
 
@@ -1356,7 +1379,8 @@ struct Lowerer {
 		::Type *odin_t,
 		const std::string &var_name,
 		const Type &vir_t,
-		std::vector<ExprPtr> *out
+		std::vector<ExprPtr> *out,
+		FuncCtx *enclosing_ctx = nullptr
 	) {
 		if (cl == nullptr) return;
 		for (isize i = 0; i < cl->items.count; i++) {
@@ -1367,16 +1391,80 @@ struct Lowerer {
 				? odin_str(item.binder.string)
 				: std::string("it");
 			FuncCtx ctx;
+			if (enclosing_ctx != nullptr) {
+				ctx = *enclosing_ctx;
+			}
 			ctx.in_contract = true;
 			ctx.local_vars[bname] = vir_t;
 			ctx.local_odin_types[bname] = odin_t;
+			if (vir_t.kind == TY_REF) {
+				ctx.local_vars[bname + "$is_nil"] = Type::make_bool();
+			}
 			std::vector<StmtPtr> dummy_stmts;
 			ExprPtr pred = lower_expr(&ctx, item.expr, nullptr, &dummy_stmts);
 			if (pred) {
 				if (bname != var_name) {
 					pred = subst_var(pred, bname, make_var(var_name, vir_t, pred->pos));
+					if (vir_t.kind == TY_REF) {
+						pred = subst_var(pred, bname + "$is_nil", make_var(var_name + "$is_nil", Type::make_bool(), pred->pos));
+					}
 				}
 				out->push_back(pred);
+			}
+		}
+	}
+
+	void extract_container_elem_refinements(
+		::Type *odin_t,
+		::Ast *type_ast,
+		const Type &vir_t,
+		ExprPtr *out_elem_ref,
+		ExprPtr *out_key_ref,
+		FuncCtx *enclosing_ctx = nullptr
+	) {
+		if (type_ast == nullptr) return;
+		::Ast *ut = ::unparen_expr(type_ast);
+		if (ut == nullptr) return;
+		::VerifyDepTypeInst *dep_inst = ::verify_get_ast_dep_type_inst(ut);
+		if (dep_inst != nullptr && dep_inst->resolved_type_ast != nullptr) {
+			ut = ::unparen_expr(dep_inst->resolved_type_ast);
+			if (ut == nullptr) return;
+		}
+		::Type *bt = odin_t != nullptr ? ::base_type(odin_t) : nullptr;
+		if (ut->kind == ::Ast_PointerType && ut->PointerType.type != nullptr && bt != nullptr && bt->kind == ::Type_Pointer) {
+			extract_container_elem_refinements(bt->Pointer.elem, ut->PointerType.type, unwrap_ref(vir_t), out_elem_ref, out_key_ref, enclosing_ctx);
+			return;
+		}
+		SourcePos pos = make_ast_pos(ut);
+		if (ut->kind == ::Ast_ArrayType && ut->ArrayType.elem != nullptr && vir_t.elem) {
+			::Type *elem_odin_t = (bt != nullptr && bt->kind == ::Type_Slice) ? bt->Slice.elem
+				: ((bt != nullptr && bt->kind == ::Type_Array) ? bt->Array.elem : nullptr);
+			std::vector<ExprPtr> elem_preds;
+			extract_type_and_ast_refinements(elem_odin_t, ut->ArrayType.elem, "it", *vir_t.elem, &elem_preds, enclosing_ctx);
+			for (size_t k = 0; k < elem_preds.size(); k++) {
+				if (out_elem_ref) *out_elem_ref = conjoin(*out_elem_ref, elem_preds[k], pos);
+			}
+		} else if (ut->kind == ::Ast_DynamicArrayType && ut->DynamicArrayType.elem != nullptr && vir_t.elem) {
+			::Type *elem_odin_t = (bt != nullptr && bt->kind == ::Type_DynamicArray) ? bt->DynamicArray.elem : nullptr;
+			std::vector<ExprPtr> elem_preds;
+			extract_type_and_ast_refinements(elem_odin_t, ut->DynamicArrayType.elem, "it", *vir_t.elem, &elem_preds, enclosing_ctx);
+			for (size_t k = 0; k < elem_preds.size(); k++) {
+				if (out_elem_ref) *out_elem_ref = conjoin(*out_elem_ref, elem_preds[k], pos);
+			}
+		} else if (ut->kind == ::Ast_MapType && bt != nullptr && bt->kind == ::Type_Map) {
+			if (ut->MapType.value != nullptr && vir_t.elem) {
+				std::vector<ExprPtr> val_preds;
+				extract_type_and_ast_refinements(bt->Map.value, ut->MapType.value, "it", *vir_t.elem, &val_preds, enclosing_ctx);
+				for (size_t k = 0; k < val_preds.size(); k++) {
+					if (out_elem_ref) *out_elem_ref = conjoin(*out_elem_ref, val_preds[k], pos);
+				}
+			}
+			if (ut->MapType.key != nullptr && vir_t.key) {
+				std::vector<ExprPtr> key_preds;
+				extract_type_and_ast_refinements(bt->Map.key, ut->MapType.key, "it", *vir_t.key, &key_preds, enclosing_ctx);
+				for (size_t k = 0; k < key_preds.size(); k++) {
+					if (out_key_ref) *out_key_ref = conjoin(*out_key_ref, key_preds[k], pos);
+				}
 			}
 		}
 	}
@@ -1392,59 +1480,80 @@ struct Lowerer {
 		std::vector<::VerifyClauseList *> lists;
 		::Entity *type_ent = nullptr;
 		::VerifyDepTypeInst *dep_inst = nullptr;
+		::Ast *eff_type_ast = type_ast;
 		if (type_ast != nullptr) {
 			::Ast *ut = ::unparen_expr(type_ast);
 			if (ut != nullptr) {
 				dep_inst = ::verify_get_ast_dep_type_inst(ut);
+				if (dep_inst != nullptr && dep_inst->resolved_type_ast != nullptr) {
+					eff_type_ast = dep_inst->resolved_type_ast;
+				}
 				type_ent = ::entity_of_node(ut);
 				if (type_ent == nullptr && ut->kind == ::Ast_SelectorExpr && ut->SelectorExpr.selector != nullptr) {
 					type_ent = ::entity_of_node(ut->SelectorExpr.selector);
 				}
 			}
 		}
-		if (dep_inst != nullptr && dep_inst->dep_type != nullptr && dep_inst->dep_type->clauses != nullptr) {
+		if (dep_inst != nullptr && dep_inst->dep_type != nullptr) {
 			::VerifyDepType *dt = dep_inst->dep_type;
-			std::vector<ExprPtr> arg_exprs;
-			FuncCtx arg_ctx;
-			if (enclosing_ctx != nullptr) {
-				arg_ctx = *enclosing_ctx;
-			}
-			arg_ctx.in_contract = true;
-			std::vector<StmtPtr> dummy_arg_stmts;
-			for (isize ai = 0; ai < dep_inst->args.count && ai < dt->params.count; ai++) {
-				ExprPtr ae = lower_expr(&arg_ctx, dep_inst->args[ai], nullptr, &dummy_arg_stmts);
-				arg_exprs.push_back(ae);
-			}
-			for (isize ci = 0; ci < dt->clauses->items.count; ci++) {
-				const ::VerifyClause &item = dt->clauses->items[ci];
-				if (item.kind != ::VerifyClause_Refine || item.expr == nullptr) continue;
-				std::string bname = (item.binder.kind == ::Token_Ident && item.binder.string.len > 0)
-					? odin_str(item.binder.string)
-					: std::string("it");
-				FuncCtx dctx;
-				dctx.in_contract = true;
-				dctx.local_vars[bname] = vir_t;
-				dctx.local_odin_types[bname] = odin_t;
-				for (isize pi = 0; pi < dt->params.count; pi++) {
-					std::string dpn = odin_str(dt->params[pi].name.string);
-					Type dpt = dt->params[pi].checked_type != nullptr
-						? lower_type(dt->params[pi].checked_type, make_pos(dt->params[pi].name.pos))
-						: ((size_t)pi < arg_exprs.size() && arg_exprs[(size_t)pi] ? arg_exprs[(size_t)pi]->type : Type::make_bv(64, false));
-					dctx.local_vars[dpn] = dpt;
-					dctx.local_odin_types[dpn] = dt->params[pi].checked_type;
+			::VerifyClauseList *dcl = dep_inst->inst_clauses != nullptr ? dep_inst->inst_clauses : dt->clauses;
+			if (dcl != nullptr) {
+				std::vector<ExprPtr> arg_exprs;
+				FuncCtx arg_ctx;
+				if (enclosing_ctx != nullptr) {
+					arg_ctx = *enclosing_ctx;
 				}
-				std::vector<StmtPtr> dummy_stmts;
-				ExprPtr pred = lower_expr(&dctx, item.expr, nullptr, &dummy_stmts);
-				if (pred) {
-					if (bname != var_name) {
-						pred = subst_var(pred, bname, make_var(var_name, vir_t, pred->pos));
+				arg_ctx.in_contract = true;
+				std::vector<StmtPtr> dummy_arg_stmts;
+				for (isize ai = 0; ai < dep_inst->args.count && ai < dt->params.count; ai++) {
+					if (dt->params[ai].is_type_param) {
+						arg_exprs.push_back(nullptr);
+					} else {
+						ExprPtr ae = lower_expr(&arg_ctx, dep_inst->args[ai], nullptr, &dummy_arg_stmts);
+						arg_exprs.push_back(ae);
 					}
-					for (isize pi = 0; pi < dt->params.count && (size_t)pi < arg_exprs.size(); pi++) {
-						if (!arg_exprs[(size_t)pi]) continue;
+				}
+				for (isize ci = 0; ci < dcl->items.count; ci++) {
+					const ::VerifyClause &item = dcl->items[ci];
+					if (item.kind != ::VerifyClause_Refine || item.expr == nullptr) continue;
+					std::string bname = (item.binder.kind == ::Token_Ident && item.binder.string.len > 0)
+						? odin_str(item.binder.string)
+						: std::string("it");
+					FuncCtx dctx;
+					dctx.in_contract = true;
+					dctx.local_vars[bname] = vir_t;
+					dctx.local_odin_types[bname] = odin_t;
+					if (vir_t.kind == TY_REF) {
+						dctx.local_vars[bname + "$is_nil"] = Type::make_bool();
+					}
+					for (isize pi = 0; pi < dt->params.count; pi++) {
+						if (dt->params[pi].is_type_param) continue;
 						std::string dpn = odin_str(dt->params[pi].name.string);
-						pred = subst_var(pred, dpn, arg_exprs[(size_t)pi]);
+						::Type *param_ot = (pi < dep_inst->arg_types.count && dep_inst->arg_types[pi] != nullptr)
+							? dep_inst->arg_types[pi]
+							: dt->params[pi].checked_type;
+						Type dpt = param_ot != nullptr
+							? lower_type(param_ot, make_pos(dt->params[pi].name.pos))
+							: ((size_t)pi < arg_exprs.size() && arg_exprs[(size_t)pi] ? arg_exprs[(size_t)pi]->type : Type::make_bv(64, false));
+						dctx.local_vars[dpn] = dpt;
+						dctx.local_odin_types[dpn] = param_ot;
 					}
-					out->push_back(pred);
+					std::vector<StmtPtr> dummy_stmts;
+					ExprPtr pred = lower_expr(&dctx, item.expr, nullptr, &dummy_stmts);
+					if (pred) {
+						if (bname != var_name) {
+							pred = subst_var(pred, bname, make_var(var_name, vir_t, pred->pos));
+							if (vir_t.kind == TY_REF) {
+								pred = subst_var(pred, bname + "$is_nil", make_var(var_name + "$is_nil", Type::make_bool(), pred->pos));
+							}
+						}
+						for (isize pi = 0; pi < dt->params.count && (size_t)pi < arg_exprs.size(); pi++) {
+							if (dt->params[pi].is_type_param || !arg_exprs[(size_t)pi]) continue;
+							std::string dpn = odin_str(dt->params[pi].name.string);
+							pred = subst_var(pred, dpn, arg_exprs[(size_t)pi]);
+						}
+						out->push_back(pred);
+					}
 				}
 			}
 		}
@@ -1463,38 +1572,91 @@ struct Lowerer {
 			}
 		}
 		for (size_t i = 0; i < lists.size(); i++) {
-			extract_clause_list_refinements(lists[i], odin_t, var_name, vir_t, out);
+			extract_clause_list_refinements(lists[i], odin_t, var_name, vir_t, out, enclosing_ctx);
 		}
 
-		if (type_ast != nullptr && type_ast->kind == ::Ast_ArrayType && type_ast->ArrayType.elem != nullptr) {
-			::VerifyClauseList *ecl = ::verify_get_ast_clauses(type_ast->ArrayType.elem);
-			if (ecl != nullptr && vir_t.elem) {
-				SourcePos pos = make_ast_pos(type_ast);
-				std::string idx_name = fresh_tmp("qi");
-				ExprPtr idx_var = make_var(idx_name, Type::make_bv(64, true), pos);
-				ExprPtr elem_access = make_slice_get(make_var(var_name, vir_t, pos), idx_var, *vir_t.elem, pos);
-				::Type *elem_odin_t = (bt != nullptr && bt->kind == ::Type_Slice) ? bt->Slice.elem
-					: ((bt != nullptr && bt->kind == ::Type_Array) ? bt->Array.elem : nullptr);
-				std::vector<ExprPtr> elem_preds;
-				extract_clause_list_refinements(ecl, elem_odin_t, "__elem", *vir_t.elem, &elem_preds);
-				for (size_t k = 0; k < elem_preds.size(); k++) {
-					ExprPtr body = subst_var(elem_preds[k], "__elem", elem_access);
-					ExprPtr q = std::make_shared<Expr>();
-					q->kind = EX_FORALL;
-					q->type = Type::make_bool();
-					q->binder = idx_name;
-					q->binder_type = Type::make_bv(64, true);
-					q->is_range_quant = true;
-					q->range_inclusive = false;
-					q->pos = pos;
-					q->args.push_back(make_bv(0, 0, 64, true, pos));
-					if (vir_t.kind == TY_FIXED_ARRAY) {
-						q->args.push_back(make_bv(0, vir_t.array_len, 64, true, pos));
-					} else {
-						q->args.push_back(make_slice_len(make_var(var_name, vir_t, pos), pos));
+		if (eff_type_ast != nullptr) {
+			::Ast *ueff = ::unparen_expr(eff_type_ast);
+			if (ueff != nullptr && (ueff->kind == ::Ast_ArrayType || ueff->kind == ::Ast_DynamicArrayType) && vir_t.elem) {
+				::Ast *elem_ast = ueff->kind == ::Ast_ArrayType ? ueff->ArrayType.elem : ueff->DynamicArrayType.elem;
+				if (elem_ast != nullptr) {
+					SourcePos pos = make_ast_pos(ueff);
+					::Type *elem_odin_t = (bt != nullptr && bt->kind == ::Type_Slice) ? bt->Slice.elem
+						: ((bt != nullptr && bt->kind == ::Type_Array) ? bt->Array.elem
+						: ((bt != nullptr && bt->kind == ::Type_DynamicArray) ? bt->DynamicArray.elem : nullptr));
+					std::vector<ExprPtr> elem_preds;
+					extract_type_and_ast_refinements(elem_odin_t, elem_ast, "__elem", *vir_t.elem, &elem_preds, enclosing_ctx);
+					if (!elem_preds.empty()) {
+						std::string idx_name = fresh_tmp("qi");
+						ExprPtr idx_var = make_var(idx_name, Type::make_bv(64, true), pos);
+						ExprPtr elem_access = make_slice_get(make_var(var_name, vir_t, pos), idx_var, *vir_t.elem, pos);
+						for (size_t k = 0; k < elem_preds.size(); k++) {
+							ExprPtr body = subst_var(elem_preds[k], "__elem", elem_access);
+							ExprPtr q = std::make_shared<Expr>();
+							q->kind = EX_FORALL;
+							q->type = Type::make_bool();
+							q->binder = idx_name;
+							q->binder_type = Type::make_bv(64, true);
+							q->is_range_quant = true;
+							q->range_inclusive = false;
+							q->pos = pos;
+							q->args.push_back(make_bv(0, 0, 64, true, pos));
+							if (vir_t.kind == TY_FIXED_ARRAY) {
+								q->args.push_back(make_bv(0, vir_t.array_len, 64, true, pos));
+							} else {
+								q->args.push_back(make_slice_len(make_var(var_name, vir_t, pos), pos));
+							}
+							q->args.push_back(body);
+							out->push_back(q);
+						}
 					}
-					q->args.push_back(body);
-					out->push_back(q);
+				}
+			} else if (ueff != nullptr && ueff->kind == ::Ast_MapType && bt != nullptr && bt->kind == ::Type_Map && vir_t.key && vir_t.elem) {
+				SourcePos pos = make_ast_pos(ueff);
+				if (ueff->MapType.value != nullptr) {
+					std::vector<ExprPtr> val_preds;
+					extract_type_and_ast_refinements(bt->Map.value, ueff->MapType.value, "__mval", *vir_t.elem, &val_preds, enclosing_ctx);
+					if (!val_preds.empty()) {
+						std::string kname = fresh_tmp("qk");
+						ExprPtr kvar = make_var(kname, *vir_t.key, pos);
+						ExprPtr mvar = make_var(var_name, vir_t, pos);
+						ExprPtr has_k = make_map_has(mvar, kvar, pos);
+						ExprPtr get_k = make_map_get(mvar, kvar, *vir_t.elem, pos);
+						for (size_t k = 0; k < val_preds.size(); k++) {
+							ExprPtr body = make_binary(BOP_IMPLIES, has_k, subst_var(val_preds[k], "__mval", get_k), Type::make_bool(), false, pos);
+							ExprPtr q = std::make_shared<Expr>();
+							q->kind = EX_FORALL;
+							q->type = Type::make_bool();
+							q->binder = kname;
+							q->binder_type = *vir_t.key;
+							q->is_range_quant = false;
+							q->pos = pos;
+							q->args.push_back(body);
+							out->push_back(q);
+						}
+					}
+				}
+				if (ueff->MapType.key != nullptr) {
+					std::vector<ExprPtr> key_preds;
+					extract_type_and_ast_refinements(bt->Map.key, ueff->MapType.key, "__mkey", *vir_t.key, &key_preds, enclosing_ctx);
+					if (!key_preds.empty()) {
+						std::string kname = fresh_tmp("qk");
+						ExprPtr kvar = make_var(kname, *vir_t.key, pos);
+						ExprPtr mvar = make_var(var_name, vir_t, pos);
+						ExprPtr has_k = make_map_has(mvar, kvar, pos);
+						for (size_t k = 0; k < key_preds.size(); k++) {
+							ExprPtr body = make_binary(BOP_IMPLIES, has_k, subst_var(key_preds[k], "__mkey", kvar), Type::make_bool(), false, pos);
+							ExprPtr q = std::make_shared<Expr>();
+							q->kind = EX_FORALL;
+							q->type = Type::make_bool();
+							q->binder = kname;
+							q->binder_type = *vir_t.key;
+							q->is_range_quant = false;
+							q->pos = pos;
+							q->args.push_back(body);
+							out->push_back(q);
+						}
+					}
 				}
 			}
 		}
@@ -1768,12 +1930,58 @@ struct Lowerer {
 		}
 	}
 
-	void emit_struct_inv_checks(FuncCtx *ctx, const ExprPtr &val, const Type &t_in, std::vector<StmtPtr> *stmts, const SourcePos &pos) {
-		if (ctx->in_contract || !val || !stmts) return;
+	static bool is_nil_ast_node(::Ast *a) {
+		::Ast *u = ::unparen_expr(a);
+		if (u == nullptr || u->kind != ::Ast_Ident) return false;
+		::Entity *e = ::entity_of_node(u);
+		if (e != nullptr && e->kind == ::Entity_Nil) return true;
+		return odin_str(u->Ident.token.string) == "nil";
+	}
+
+	ExprPtr compute_ptr_is_nil_expr(FuncCtx *ctx, ::Ast *rhs_ast, const ExprPtr &rhs_expr, const SourcePos &pos) {
+		if (is_nil_ast_node(rhs_ast)) {
+			return make_bool(true, pos);
+		}
+		::Ast *u = ::unparen_expr(rhs_ast);
+		if (u != nullptr && u->kind == ::Ast_UnaryExpr && u->UnaryExpr.op.kind == ::Token_And) {
+			return make_bool(false, pos);
+		}
+		if (rhs_expr && rhs_expr->kind == EX_VAR && !rhs_expr->name.empty() && rhs_expr->type.kind == TY_REF) {
+			std::string snil = rhs_expr->name + "$is_nil";
+			if (ctx->local_vars.count(snil) == 0) {
+				ctx->local_vars[snil] = Type::make_bool();
+			}
+			return make_var(snil, Type::make_bool(), pos);
+		}
+		return make_bool(false, pos);
+	}
+
+	void emit_union_variant_checks(FuncCtx *ctx, const ExprPtr &expr, std::vector<StmtPtr> *stmts, const SourcePos &pos) {
+		if (ctx->in_contract || !expr || !stmts || expr->kind != EX_UNION_MK || expr->args.empty()) return;
+		const Type &ut = unwrap_ref(expr->type);
+		if (ut.kind != TY_UNION) return;
+		const UnionDef *udef = prog->find_union(ut.name);
+		if (!udef || expr->union_tag < 0 || (size_t)expr->union_tag >= udef->variants.size()) return;
+		if ((size_t)expr->union_tag < udef->variant_refinements.size() && udef->variant_refinements[(size_t)expr->union_tag]) {
+			emit_refinement_check(
+				ctx,
+				udef->variant_refinements[(size_t)expr->union_tag],
+				"it",
+				expr->args[0],
+				"union variant refinement for " + udef->name,
+				stmts,
+				pos
+			);
+		}
+		emit_union_variant_checks(ctx, expr->args[0], stmts, pos);
+	}
+
+	void emit_struct_inv_checks(FuncCtx *ctx, const ExprPtr &val, const Type &t_in, std::vector<StmtPtr> *stmts, const SourcePos &pos, int depth = 0) {
+		if (ctx->in_contract || !val || !stmts || depth > 4) return;
 		const Type &t = unwrap_ref(t_in);
 		if (t.kind != TY_STRUCT) return;
 		const StructDef *sdef = prog->find_struct(t.name);
-		if (!sdef || sdef->invariants.empty()) return;
+		if (!sdef) return;
 		for (size_t i = 0; i < sdef->invariants.size(); i++) {
 			ExprPtr inst = subst_var(sdef->invariants[i], sdef->binder, val);
 			stmts->push_back(make_assert_stmt(
@@ -1783,6 +1991,32 @@ struct Lowerer {
 				inst,
 				pos
 			));
+		}
+		for (size_t f = 0; f < sdef->fields.size(); f++) {
+			const FieldDef &fd = sdef->fields[f];
+			ExprPtr fval = make_struct_get(val, fd.name, fd.type, pos);
+			if (fd.refinement) {
+				ExprPtr inst = subst_var(fd.refinement, "it", fval);
+				if (!fd.name.empty()) {
+					inst = subst_var(inst, fd.name, fval);
+				}
+				for (size_t j = 0; j < f; j++) {
+					const FieldDef &prev = sdef->fields[j];
+					if (!prev.name.empty()) {
+						inst = subst_var(inst, prev.name, make_struct_get(val, prev.name, prev.type, pos));
+					}
+				}
+				stmts->push_back(make_assert_stmt(
+					OB_TYPE_REFINE,
+					ctx->fn ? ctx->fn->name : "",
+					"field refinement for " + sdef->name + "." + fd.name,
+					inst,
+					pos
+				));
+			}
+			if (unwrap_ref(fd.type).kind == TY_STRUCT) {
+				emit_struct_inv_checks(ctx, fval, fd.type, stmts, pos, depth + 1);
+			}
 		}
 	}
 
@@ -3228,7 +3462,17 @@ struct Lowerer {
 				vals.push_back(make_default_expr(prog, elem_t, pos));
 			} else {
 				for (size_t vi = 0; vi < elem_asts.size(); vi++) {
-					vals.push_back(coerce_to_type(lower_expr(ctx, elem_asts[vi], &elem_t, stmts), elem_t, pos));
+					ExprPtr ev = coerce_to_type(lower_expr(ctx, elem_asts[vi], &elem_t, stmts), elem_t, pos);
+					emit_union_variant_checks(ctx, ev, stmts, pos);
+					vals.push_back(ev);
+				}
+			}
+			if (lv_steps.empty()) {
+				std::unordered_map<std::string, ExprPtr>::const_iterator erit = ctx->local_elem_refinements.find(root_var);
+				if (erit != ctx->local_elem_refinements.end() && erit->second) {
+					for (size_t vi = 0; vi < vals.size(); vi++) {
+						emit_refinement_check(ctx, erit->second, "it", vals[vi], "element refinement on append to " + root_var, stmts, pos);
+					}
 				}
 			}
 
@@ -4713,6 +4957,15 @@ struct Lowerer {
 			ExprPtr ae = lower_expr(ctx, arg, pt_hint, stmts);
 			if (pt_hint != nullptr) {
 				ae = coerce_to_type(ae, *pt_hint, pos);
+				emit_union_variant_checks(ctx, ae, stmts, pos);
+				if (pt_hint->kind == TY_REF && is_nil_ast_node(arg) && !ctx->in_contract && stmts != nullptr) {
+					std::string ntmp = fresh_tmp("nilptr");
+					ctx->local_vars[ntmp] = *pt_hint;
+					ctx->local_vars[ntmp + "$is_nil"] = Type::make_bool();
+					stmts->push_back(make_assign_stmt(ntmp, *pt_hint, ae, pos));
+					stmts->push_back(make_assign_stmt(ntmp + "$is_nil", Type::make_bool(), make_bool(true, pos), pos));
+					ae = make_var(ntmp, *pt_hint, pos);
+				}
 			}
 			if (cur_pi < slot_args.size()) {
 				slot_args[cur_pi] = ae;
@@ -4834,26 +5087,6 @@ struct Lowerer {
 			lowered_args.push_back(extra_args[k]);
 		}
 
-		if (!ctx->in_contract && stmts != nullptr && callee_fn != nullptr) {
-			for (size_t pi = 0; pi < lowered_args.size() && pi < callee_fn->params.size(); pi++) {
-				if (!callee_fn->params[pi].refinement) continue;
-				ExprPtr inst = callee_fn->params[pi].refinement;
-				for (size_t k = 0; k < lowered_args.size() && k < callee_fn->params.size(); k++) {
-					if (!callee_fn->params[k].name.empty() && lowered_args[k]) {
-						inst = subst_var(inst, callee_fn->params[k].name, lowered_args[k]);
-					}
-				}
-				inst = subst_var(inst, "it", lowered_args[pi]);
-				stmts->push_back(make_assert_stmt(
-					OB_TYPE_REFINE,
-					ctx->fn ? ctx->fn->name : "",
-					"parameter refinement for " + callee_name + "." + callee_fn->params[pi].name,
-					inst,
-					pos
-				));
-			}
-		}
-
 		StmtPtr cs = std::make_shared<Stmt>();
 		cs->kind = ST_CALL;
 		cs->pos = pos;
@@ -4884,9 +5117,10 @@ struct Lowerer {
 			if (ptr_res) return ptr_res;
 			ExprPtr cast_e = coerce_to_type(arg, dst, pos);
 			emit_enum_valid_check(ctx, cast_e, src_t, dst, stmts, pos);
+			emit_union_variant_checks(ctx, cast_e, stmts, pos);
 			if (!ctx->in_contract && stmts != nullptr) {
 				std::vector<ExprPtr> refs;
-				extract_type_and_ast_refinements(proc_ast->tav.type, proc_ast, "__cast", dst, &refs);
+				extract_type_and_ast_refinements(proc_ast->tav.type, proc_ast, "__cast", dst, &refs, ctx);
 				for (size_t i = 0; i < refs.size(); i++) {
 					emit_refinement_check(ctx, refs[i], "__cast", cast_e, "type refinement on conversion", stmts, pos);
 				}
@@ -5127,8 +5361,24 @@ struct Lowerer {
 					if (!val) {
 						val = make_default_expr(prog, fd.type, pos);
 					}
-					if (fd.refinement) {
-						emit_refinement_check(ctx, fd.refinement, "it", val, "field refinement for " + sdef->name + "." + fd.name, stmts, pos);
+					emit_union_variant_checks(ctx, val, stmts, pos);
+					if (fd.refinement && !ctx->in_contract && stmts != nullptr) {
+						ExprPtr inst = subst_var(fd.refinement, "it", val);
+						if (!fd.name.empty()) {
+							inst = subst_var(inst, fd.name, val);
+						}
+						for (size_t j = 0; j < f && j < fvals.size(); j++) {
+							if (!sdef->fields[j].name.empty()) {
+								inst = subst_var(inst, sdef->fields[j].name, fvals[j]);
+							}
+						}
+						stmts->push_back(make_assert_stmt(
+							OB_TYPE_REFINE,
+							ctx->fn ? ctx->fn->name : "",
+							"field refinement for " + sdef->name + "." + fd.name,
+							inst,
+							pos
+						));
 					}
 					fvals.push_back(val);
 				}
@@ -5139,7 +5389,16 @@ struct Lowerer {
 				ctx->local_vars[tmp] = ut;
 				stmts->push_back(make_assign_stmt(tmp, ut, mk, pos));
 				ExprPtr tvar = make_var(tmp, ut, pos);
-				emit_struct_inv_checks(ctx, tvar, ut, stmts, pos);
+				for (size_t i = 0; i < sdef->invariants.size(); i++) {
+					ExprPtr inst = subst_var(sdef->invariants[i], sdef->binder, tvar);
+					stmts->push_back(make_assert_stmt(
+						OB_STRUCT_INV,
+						ctx->fn ? ctx->fn->name : "",
+						"struct invariant for " + sdef->name,
+						inst,
+						pos
+					));
+				}
 				return tvar;
 			}
 			return mk;
@@ -5151,6 +5410,10 @@ struct Lowerer {
 			mk->type = ut;
 			mk->pos = pos;
 			const Type *ehint = ut.elem ? ut.elem.get() : nullptr;
+			ExprPtr lit_elem_ref;
+			if (!ctx->in_contract && stmts != nullptr && node->CompoundLit.type != nullptr) {
+				extract_container_elem_refinements(::type_of_expr(node), node->CompoundLit.type, ut, &lit_elem_ref, nullptr, ctx);
+			}
 			bool has_keyed = false;
 			for (isize i = 0; i < node->CompoundLit.elems.count; i++) {
 				if (node->CompoundLit.elems[i] != nullptr && node->CompoundLit.elems[i]->kind == ::Ast_FieldValue) {
@@ -5206,7 +5469,13 @@ struct Lowerer {
 					elem = elem->FieldValue.value;
 				}
 				ExprPtr ev = lower_expr(ctx, elem, ehint, stmts);
-				if (ehint != nullptr) ev = coerce_to_type(ev, *ehint, pos);
+				if (ehint != nullptr) {
+					ev = coerce_to_type(ev, *ehint, pos);
+					emit_union_variant_checks(ctx, ev, stmts, pos);
+				}
+				if (lit_elem_ref) {
+					emit_refinement_check(ctx, lit_elem_ref, "it", ev, "element refinement in literal", stmts, pos);
+				}
 				mk->args.push_back(ev);
 			}
 			return mk;
@@ -5898,6 +6167,11 @@ struct Lowerer {
 				ctx->local_vars[vname] = vt;
 				ctx->local_odin_types[vname] = ot;
 				ExprPtr def_v = make_default_expr(prog, vt, pos);
+				if (vt.kind == TY_REF) {
+					ctx->pointer_vars.insert(vname);
+					ctx->local_vars[vname + "$is_nil"] = Type::make_bool();
+					out->push_back(make_assign_stmt(vname + "$is_nil", Type::make_bool(), make_bool(true, pos), pos));
+				}
 				emit_struct_inv_checks(ctx, def_v, vt, out, pos);
 				std::vector<ExprPtr> refs;
 				extract_type_and_ast_refinements(ot, vd.type, vname, vt, &refs, ctx);
@@ -5905,15 +6179,15 @@ struct Lowerer {
 				for (size_t r = 0; r < refs.size(); r++) {
 					combined_ref = conjoin(combined_ref, refs[r], pos);
 				}
+				ExprPtr elem_ref, key_ref;
+				extract_container_elem_refinements(ot, vd.type, vt, &elem_ref, &key_ref, ctx);
+				if (elem_ref) ctx->local_elem_refinements[vname] = elem_ref;
+				if (key_ref) ctx->local_key_refinements[vname] = key_ref;
 				if (combined_ref) {
 					ctx->local_refinements[vname] = combined_ref;
 					emit_refinement_check(ctx, combined_ref, vname, def_v, "type refinement for " + vname, out, pos);
 				}
 				out->push_back(make_assign_stmt(vname, vt, def_v, pos));
-				if (vt.kind == TY_REF) {
-					ctx->local_vars[vname + "$is_nil"] = Type::make_bool();
-					out->push_back(make_assign_stmt(vname + "$is_nil", Type::make_bool(), make_bool(true, pos), pos));
-				}
 			}
 			return;
 		}
@@ -6082,6 +6356,7 @@ struct Lowerer {
 			var_odin_types.push_back(ot);
 			ExprPtr rv = lower_expr(ctx, vd.values[i], &vt, out);
 			rv = coerce_to_type(rv, vt, pos);
+			emit_union_variant_checks(ctx, rv, out, pos);
 			lowered_rhs.push_back(rv);
 		}
 
@@ -6095,6 +6370,10 @@ struct Lowerer {
 			if (ot != nullptr) {
 				::Type *obt = ::base_type(ot);
 				if (obt != nullptr && obt->kind == ::Type_Pointer) {
+					ctx->pointer_vars.insert(vname);
+					ctx->local_vars[vname + "$is_nil"] = Type::make_bool();
+					ExprPtr nil_e = compute_ptr_is_nil_expr(ctx, vd.values[(isize)i], lowered_rhs[i], pos);
+					out->push_back(make_assign_stmt(vname + "$is_nil", Type::make_bool(), nil_e, pos));
 					PtrArgTarget alias_tgt = extract_ptr_arg_target(ctx, vd.values[(isize)i], lowered_rhs[i], out, pos, true);
 					if (!alias_tgt.root_var.empty()) {
 						ctx->ptr_aliases[vname] = std::move(alias_tgt);
@@ -6114,15 +6393,34 @@ struct Lowerer {
 				}
 			}
 
+			::Ast *inferred_type_ast = vd.type;
+			if (inferred_type_ast == nullptr && (isize)i < vd.values.count && vd.values[(isize)i] != nullptr) {
+				::Ast *rv_ast = ::unparen_expr(vd.values[(isize)i]);
+				if (rv_ast != nullptr && rv_ast->kind == ::Ast_CompoundLit && rv_ast->CompoundLit.type != nullptr) {
+					inferred_type_ast = rv_ast->CompoundLit.type;
+				} else if (rv_ast != nullptr && rv_ast->kind == ::Ast_CallExpr && rv_ast->CallExpr.args.count >= 1) {
+					::Ast *p_ast = ::unparen_expr(rv_ast->CallExpr.proc);
+					if (p_ast != nullptr && p_ast->kind == ::Ast_Ident && odin_str(p_ast->Ident.token.string) == "make") {
+						inferred_type_ast = rv_ast->CallExpr.args[0];
+					}
+				}
+			}
 			std::vector<ExprPtr> refs;
-			extract_type_and_ast_refinements(ot, vd.type, vname, vt, &refs);
+			extract_type_and_ast_refinements(ot, inferred_type_ast, vname, vt, &refs, ctx);
 			ExprPtr combined_ref;
 			for (size_t r = 0; r < refs.size(); r++) {
 				combined_ref = conjoin(combined_ref, refs[r], pos);
 			}
+			ExprPtr elem_ref;
+			ExprPtr key_ref;
+			extract_container_elem_refinements(ot, inferred_type_ast, vt, &elem_ref, &key_ref, ctx);
+			if (elem_ref) ctx->local_elem_refinements[vname] = elem_ref;
+			if (key_ref) ctx->local_key_refinements[vname] = key_ref;
 			if (combined_ref) {
 				ctx->local_refinements[vname] = combined_ref;
-				emit_refinement_check(ctx, combined_ref, vname, lowered_rhs[i], "type refinement for " + vname, out, pos);
+				if (vd.type != nullptr) {
+					emit_refinement_check(ctx, combined_ref, vname, lowered_rhs[i], "type refinement for " + vname, out, pos);
+				}
 			}
 			out->push_back(make_assign_stmt(vname, vt, lowered_rhs[i], pos));
 		}
@@ -6410,22 +6708,27 @@ struct Lowerer {
 		for (size_t i = steps.size(); i > 0; i--) {
 			const LValueStep &st = steps[i - 1];
 			if (st.kind == LValueStep::STEP_FIELD) {
-				const Type &bt = unwrap_ref(st.base_before->type);
-				if (bt.kind == TY_STRUCT) {
-					const StructDef *sdef = prog->find_struct(bt.name);
-					if (sdef) {
-						for (size_t f = 0; f < sdef->fields.size(); f++) {
-							if (sdef->fields[f].name == st.field_name && sdef->fields[f].refinement) {
-								emit_refinement_check(ctx, sdef->fields[f].refinement, "it", cur, "field refinement for " + sdef->name + "." + st.field_name, stmts, st.pos);
-							}
-						}
-					}
-				}
 				cur = make_struct_set(st.base_before, st.field_name, cur, st.pos);
 				emit_struct_inv_checks(ctx, cur, st.base_before->type, stmts, st.pos);
 			} else if (st.kind == LValueStep::STEP_MAP_KEY) {
+				if (i == 1) {
+					std::unordered_map<std::string, ExprPtr>::const_iterator erit = ctx->local_elem_refinements.find(root_var);
+					if (erit != ctx->local_elem_refinements.end() && erit->second) {
+						emit_refinement_check(ctx, erit->second, "it", cur, "map value refinement for " + root_var, stmts, st.pos);
+					}
+					std::unordered_map<std::string, ExprPtr>::const_iterator krit = ctx->local_key_refinements.find(root_var);
+					if (krit != ctx->local_key_refinements.end() && krit->second && st.index_expr) {
+						emit_refinement_check(ctx, krit->second, "it", st.index_expr, "map key refinement for " + root_var, stmts, st.pos);
+					}
+				}
 				cur = make_map_set(st.base_before, st.index_expr, cur, st.pos);
 			} else {
+				if (i == 1) {
+					std::unordered_map<std::string, ExprPtr>::const_iterator erit = ctx->local_elem_refinements.find(root_var);
+					if (erit != ctx->local_elem_refinements.end() && erit->second) {
+						emit_refinement_check(ctx, erit->second, "it", cur, "element refinement for " + root_var, stmts, st.pos);
+					}
+				}
 				cur = make_slice_set(st.base_before, st.index_expr, cur, st.pos);
 			}
 		}
@@ -6635,7 +6938,10 @@ struct Lowerer {
 			for (isize i = 0; i < as.lhs.count && i < as.rhs.count; i++) {
 				Type lt = ::is_blank_ident(as.lhs[i]) ? Type::make_unit() : lower_type(::type_of_expr(as.lhs[i]), pos);
 				ExprPtr rv = lower_expr(ctx, as.rhs[i], lt.kind != TY_UNIT ? &lt : nullptr, out);
-				if (lt.kind != TY_UNIT) rv = coerce_to_type(rv, lt, pos);
+				if (lt.kind != TY_UNIT) {
+					rv = coerce_to_type(rv, lt, pos);
+					emit_union_variant_checks(ctx, rv, out, pos);
+				}
 				if (as.lhs.count > 1 && !::is_blank_ident(as.lhs[i])) {
 					std::string tn = fresh_tmp("asgn");
 					ctx->local_vars[tn] = rv->type;
@@ -6658,6 +6964,9 @@ struct Lowerer {
 						::Type *lbt = ::base_type(lot);
 						if (lbt != nullptr && lbt->kind == ::Type_Pointer) {
 							std::string vn = odin_str(lhs_u->Ident.token.string);
+							ctx->local_vars[vn + "$is_nil"] = Type::make_bool();
+							ExprPtr nil_e = compute_ptr_is_nil_expr(ctx, as.rhs[(isize)i], rhs_vals[i], pos);
+							out->push_back(make_assign_stmt(vn + "$is_nil", Type::make_bool(), nil_e, pos));
 							PtrArgTarget alias_tgt = extract_ptr_arg_target(ctx, as.rhs[(isize)i], rhs_vals[i], out, pos, true);
 							if (!alias_tgt.root_var.empty()) {
 								new_ptr_aliases.push_back(std::make_pair(vn, std::move(alias_tgt)));
@@ -8193,12 +8502,6 @@ struct Lowerer {
 					}
 					lower_multi_return_call(ctx, r0, rnames, rtypes, out);
 					emit_defers_down_to(ctx, 0, out);
-					for (size_t i = 0; i < fn->returns.size(); i++) {
-						if (fn->returns[i].refinement) {
-							ExprPtr rv = make_var(fn->returns[i].name, fn->returns[i].type, pos);
-							emit_refinement_check(ctx, fn->returns[i].refinement, fn->returns[i].name, rv, "return refinement for " + fn->returns[i].name, out, pos);
-						}
-					}
 					StmtPtr ret_s = std::make_shared<Stmt>();
 					ret_s->kind = ST_RETURN;
 					ret_s->pos = pos;
@@ -8211,7 +8514,10 @@ struct Lowerer {
 			for (isize i = 0; i < rs.results.count; i++) {
 				const Type *hint = ((size_t)i < fn->returns.size()) ? &fn->returns[(size_t)i].type : nullptr;
 				ExprPtr rv = lower_expr(ctx, rs.results[i], hint, out);
-				if (hint != nullptr) rv = coerce_to_type(rv, *hint, pos);
+				if (hint != nullptr) {
+					rv = coerce_to_type(rv, *hint, pos);
+					emit_union_variant_checks(ctx, rv, out, pos);
+				}
 				if (rs.results.count > 1) {
 					std::string tn = fresh_tmp("ret");
 					ctx->local_vars[tn] = rv->type;
@@ -8223,20 +8529,16 @@ struct Lowerer {
 			}
 
 			for (size_t i = 0; i < vals.size() && i < fn->returns.size(); i++) {
+				if (fn->returns[i].type.kind == TY_REF && (isize)i < rs.results.count) {
+					ctx->local_vars[fn->returns[i].name + "$is_nil"] = Type::make_bool();
+					ExprPtr nil_e = compute_ptr_is_nil_expr(ctx, rs.results[(isize)i], vals[i], pos);
+					out->push_back(make_assign_stmt(fn->returns[i].name + "$is_nil", Type::make_bool(), nil_e, pos));
+				}
 				out->push_back(make_assign_stmt(fn->returns[i].name, fn->returns[i].type, vals[i], pos));
 			}
 		}
 
 		emit_defers_down_to(ctx, 0, out);
-
-		if (fn != nullptr && !fn->returns.empty()) {
-			for (size_t i = 0; i < fn->returns.size(); i++) {
-				if (fn->returns[i].refinement) {
-					ExprPtr rv = make_var(fn->returns[i].name, fn->returns[i].type, pos);
-					emit_refinement_check(ctx, fn->returns[i].refinement, fn->returns[i].name, rv, "return refinement for " + fn->returns[i].name, out, pos);
-				}
-			}
-		}
 
 		StmtPtr ret_s = std::make_shared<Stmt>();
 		ret_s->kind = ST_RETURN;
@@ -8802,6 +9104,17 @@ struct Lowerer {
 		ctx.is_wrapping = ctx.fn->is_wrapping;
 
 		::Type *pt = e->type != nullptr ? ::base_type(e->type) : nullptr;
+		std::vector<::Ast *> param_type_asts;
+		if (proc_lit->ProcLit.type != nullptr && proc_lit->ProcLit.type->kind == ::Ast_ProcType &&
+		    proc_lit->ProcLit.type->ProcType.params != nullptr) {
+			::Ast *fl = proc_lit->ProcLit.type->ProcType.params;
+			for (isize i = 0; i < fl->FieldList.list.count; i++) {
+				::Ast *af = fl->FieldList.list[i];
+				if (af == nullptr || af->kind != ::Ast_Field) continue;
+				isize n = af->Field.names.count > 0 ? af->Field.names.count : 1;
+				for (isize k = 0; k < n; k++) param_type_asts.push_back(af->Field.type);
+			}
+		}
 		for (size_t i = 0; i < ctx.fn->params.size(); i++) {
 			const Param &p = ctx.fn->params[i];
 			ctx.local_vars[p.name] = p.type;
@@ -8809,7 +9122,14 @@ struct Lowerer {
 			if (p.refinement) ctx.local_refinements[p.name] = p.refinement;
 			if (pt != nullptr && pt->kind == ::Type_Proc && pt->Proc.params != nullptr &&
 			    (isize)i < pt->Proc.params->Tuple.variables.count) {
-				ctx.local_odin_types[p.name] = pt->Proc.params->Tuple.variables[(isize)i]->type;
+				::Type *pot = pt->Proc.params->Tuple.variables[(isize)i]->type;
+				ctx.local_odin_types[p.name] = pot;
+				if (i < param_type_asts.size() && param_type_asts[i] != nullptr) {
+					ExprPtr eref, kref;
+					extract_container_elem_refinements(pot, param_type_asts[i], p.type, &eref, &kref, &ctx);
+					if (eref) ctx.local_elem_refinements[p.name] = eref;
+					if (kref) ctx.local_key_refinements[p.name] = kref;
+				}
 			}
 		}
 
@@ -8937,6 +9257,17 @@ struct Lowerer {
 		ctx.is_wrapping = ctx.fn->is_wrapping;
 
 		::Type *pt = e->type != nullptr ? ::base_type(e->type) : nullptr;
+		std::vector<::Ast *> param_type_asts;
+		if (proc_lit->ProcLit.type != nullptr && proc_lit->ProcLit.type->kind == ::Ast_ProcType &&
+		    proc_lit->ProcLit.type->ProcType.params != nullptr) {
+			::Ast *fl = proc_lit->ProcLit.type->ProcType.params;
+			for (isize i = 0; i < fl->FieldList.list.count; i++) {
+				::Ast *af = fl->FieldList.list[i];
+				if (af == nullptr || af->kind != ::Ast_Field) continue;
+				isize n = af->Field.names.count > 0 ? af->Field.names.count : 1;
+				for (isize k = 0; k < n; k++) param_type_asts.push_back(af->Field.type);
+			}
+		}
 		for (size_t i = 0; i < ctx.fn->params.size(); i++) {
 			const Param &p = ctx.fn->params[i];
 			ctx.local_vars[p.name] = p.type;
@@ -8944,7 +9275,14 @@ struct Lowerer {
 			if (p.refinement) ctx.local_refinements[p.name] = p.refinement;
 			if (pt != nullptr && pt->kind == ::Type_Proc && pt->Proc.params != nullptr &&
 			    (isize)i < pt->Proc.params->Tuple.variables.count) {
-				ctx.local_odin_types[p.name] = pt->Proc.params->Tuple.variables[(isize)i]->type;
+				::Type *pot = pt->Proc.params->Tuple.variables[(isize)i]->type;
+				ctx.local_odin_types[p.name] = pot;
+				if (i < param_type_asts.size() && param_type_asts[i] != nullptr) {
+					ExprPtr eref, kref;
+					extract_container_elem_refinements(pot, param_type_asts[i], p.type, &eref, &kref, &ctx);
+					if (eref) ctx.local_elem_refinements[p.name] = eref;
+					if (kref) ctx.local_key_refinements[p.name] = kref;
+				}
 			}
 		}
 		for (size_t i = 0; i < ctx.fn->returns.size(); i++) {

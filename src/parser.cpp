@@ -3427,7 +3427,11 @@ gb_internal Ast *parse_operand(AstFile *f, bool lhs) {
 	case Token_Pointer: {
 		Token token = expect_token(f, Token_Pointer);
 		Ast *elem = parse_type(f);
-		return ast_pointer_type(f, token, elem);
+		Ast *ptr = ast_pointer_type(f, token, elem);
+		if (verify_file_enabled(f)) {
+			verify_hoist_pointer_refinement(ptr, elem);
+		}
+		return ptr;
 	} break;
 
 	case Token_Mul:
@@ -3456,12 +3460,19 @@ gb_internal Ast *parse_operand(AstFile *f, bool lhs) {
 			expect_token(f, Token_CloseBracket);
 
 			Ast *elem = parse_type(f);
-
-			if (capacity == nullptr) {
-				return ast_dynamic_array_type(f, token, elem);
-			} else {
-				return ast_fixed_capacity_dynamic_array_type(f, token, capacity, elem);
+			Ast *dyn = (capacity == nullptr)
+				? ast_dynamic_array_type(f, token, elem)
+				: ast_fixed_capacity_dynamic_array_type(f, token, capacity, elem);
+			if (verify_file_enabled(f)) {
+				VerifyClauseList *ecl = verify_get_ast_clauses(elem);
+				if (ecl != nullptr && verify_clause_list_targets_slice(ecl, elem)) {
+					verify_set_ast_clauses(elem, nullptr);
+					verify_set_ast_clauses(dyn, ecl);
+				} else if (ecl != nullptr) {
+					verify_register_slice_parent(dyn, elem);
+				}
 			}
+			return dyn;
 		} else if (f->curr_token.kind != Token_CloseBracket) {
 			f->expr_level++;
 			count_expr = parse_expr(f, false);
@@ -3476,6 +3487,8 @@ gb_internal Ast *parse_operand(AstFile *f, bool lhs) {
 			if (ecl != nullptr && verify_clause_list_targets_slice(ecl, elem)) {
 				verify_set_ast_clauses(elem, nullptr);
 				verify_set_ast_clauses(arr, ecl);
+			} else if (ecl != nullptr) {
+				verify_register_slice_parent(arr, elem);
 			}
 		}
 		return arr;
@@ -4585,6 +4598,9 @@ gb_internal Ast *parse_value_decl(AstFile *f, Array<Ast *> names, CommentGroup *
 			is_mutable = sep.kind != Token_Colon;
 		}
 		values = parse_rhs_expr_list(f);
+		if (!is_mutable && type == nullptr && names.count == 1 && values.count == 1 && verify_file_enabled(f)) {
+			verify_rewrite_parametric_type_decl(f, &names[0], &values[0]);
+		}
 		if (values.count > names.count) {
 			syntax_error(f->curr_token, "Too many values on the right hand side of the declaration");
 		} else if (values.count < names.count && !is_mutable) {
