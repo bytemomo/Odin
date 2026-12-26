@@ -1775,4 +1775,34 @@ echo "$out" | grep -q "Unknown attribute element name 'pure'" || fail "non-#+ver
 
 pass "attribute validation & legacy #modifier rejection"
 
+# M0.2: Auto-trigger synthesis for slice/array quantifiers + nested struct/array mutation framing
+mkdir -p "$TMP_DIR/m02_smt"
+out="$("$ODIN_BIN" verify "$SCRIPT_DIR/m02_pass" -verify-z3="$Z3_LIB" -verify-no-cache -verify-dump-smt="$TMP_DIR/m02_smt" 2>&1)"
+echo "$out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "m02_pass failed: $out"
+grep -rq ":pattern ((select" "$TMP_DIR/m02_smt" || fail "m02_pass did not synthesize :pattern select triggers"
+"$ODIN_BIN" build "$SCRIPT_DIR/m02_pass" -verify -verify-z3="$Z3_LIB" -verify-no-cache -out:"$TMP_DIR/m02_pass_bin" >/dev/null
+"$TMP_DIR/m02_pass_bin" | grep -q "m02_pass OK" || fail "m02_pass runtime failed"
+pass "m02_pass (slice/multi-array/u32/bool auto-triggers + nested struct/array framing + erasure)"
+
+m02_neg_json="$("$ODIN_BIN" verify "$SCRIPT_DIR/m02_neg" -verify-z3="$Z3_LIB" -verify-no-cache -verify-format=json 2>&1 || true)"
+python3 -c '
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["ok"] is False, d
+assert d["errors"] == 0, d
+expected = [
+    "bad_prefix_off_by_one",
+    "bad_multi_array_wrong_val",
+    "bad_nested_sibling_clobbered",
+    "bad_nested_whole_overwrite",
+    "bad_nested_slice_rebind",
+    "bad_nested_append_len",
+]
+refuted = [r for r in d["results"] if r["status"] == "refuted"]
+for ep in expected:
+    hits = [r for r in refuted if r["proc"].endswith("." + ep)]
+    assert hits, (ep, [(r["proc"], r["status"], r["kind"]) for r in d["results"] if r["status"] != "proved"])
+' "$m02_neg_json" || fail "m02_neg validation failed: $m02_neg_json"
+pass "m02_neg (6/6 M0.2 auto-trigger & nested-framing soundness negatives refuted)"
+
 echo "ALL VERIFY TESTS PASSED!"

@@ -97,20 +97,76 @@ static ExprPtr subst_expr_rec(
 	case EX_LEN_CONST:
 		res = e;
 		break;
+	case EX_STRUCT_GET: {
+		if (e->args.size() == 1) {
+			ExprPtr base = subst_expr_rec(e->args[0], var_env, old_env, bound, memo);
+			while (base) {
+				if (base->kind == EX_STRUCT_SET && base->args.size() == 2) {
+					if (base->field_or_callee == e->field_or_callee) {
+						if (base->args[1] && base->args[1]->type.equals(e->type)) {
+							res = base->args[1];
+							goto subst_done;
+						}
+						break;
+					}
+					base = base->args[0];
+					continue;
+				}
+				if (base->kind == EX_STRUCT_MK && base->field_names.size() == base->args.size()) {
+					for (size_t fi = 0; fi < base->field_names.size(); fi++) {
+						if (base->field_names[fi] == e->field_or_callee && base->args[fi] &&
+						    base->args[fi]->type.equals(e->type)) {
+							res = base->args[fi];
+							goto subst_done;
+						}
+					}
+				}
+				break;
+			}
+			ExprPtr ne = std::make_shared<Expr>(*e);
+			ne->args[0] = base;
+			res = ne;
+		}
+		break;
+	}
+	case EX_STRUCT_SET: {
+		if (e->args.size() == 2) {
+			ExprPtr base = subst_expr_rec(e->args[0], var_env, old_env, bound, memo);
+			ExprPtr val = subst_expr_rec(e->args[1], var_env, old_env, bound, memo);
+			while (base && base->kind == EX_STRUCT_SET && base->args.size() == 2 &&
+			       base->field_or_callee == e->field_or_callee) {
+				base = base->args[0];
+			}
+			ExprPtr ne = std::make_shared<Expr>(*e);
+			ne->args[0] = base;
+			ne->args[1] = val;
+			res = ne;
+		}
+		break;
+	}
+	case EX_SLICE_LEN:
+	case EX_SLICE_CAP: {
+		if (e->args.size() == 1) {
+			ExprPtr base = subst_expr_rec(e->args[0], var_env, old_env, bound, memo);
+			while (base && base->kind == EX_SLICE_SET && base->args.size() == 3) {
+				base = base->args[0];
+			}
+			ExprPtr ne = std::make_shared<Expr>(*e);
+			ne->args[0] = base;
+			res = ne;
+		}
+		break;
+	}
 	case EX_UNARY:
 	case EX_BINARY:
 	case EX_ITE:
 	case EX_CAST:
 	case EX_MATH_INT:
 	case EX_STRUCT_MK:
-	case EX_STRUCT_GET:
-	case EX_STRUCT_SET:
-	case EX_SLICE_LEN:
 	case EX_SLICE_GET:
 	case EX_SLICE_SET:
 	case EX_SLICE_SUB:
 	case EX_SLICE_MK:
-	case EX_SLICE_CAP:
 	case EX_MAP_MK:
 	case EX_MAP_LEN:
 	case EX_MAP_HAS:
@@ -133,6 +189,7 @@ static ExprPtr subst_expr_rec(
 		break;
 	}
 	}
+subst_done:
 	if (memo != nullptr && bound.empty()) {
 		(*memo)[e.get()] = res;
 	}
@@ -1117,30 +1174,59 @@ struct VcGenerator {
 		}
 		std::sort(mod_vars.begin(), mod_vars.end());
 
+		struct FieldWriteNode {
+			bool whole_written;
+			bool slice_elem_only;
+			std::unordered_map<std::string, FieldWriteNode> children;
+			FieldWriteNode() : whole_written(false), slice_elem_only(false) {}
+		};
 		struct LoopWriteInfo {
-			std::unordered_set<std::string> whole_written;
-			std::unordered_map<std::string, std::unordered_set<std::string>> written_fields;
-			std::unordered_set<std::string> slice_elem_only;
+			std::unordered_map<std::string, FieldWriteNode> vars;
 		};
-		auto is_struct_set_chain_for = [](const ExprPtr &e, const std::string &var, std::unordered_set<std::string> *fields) -> bool {
-			ExprPtr cur = e;
-			bool any = false;
-			while (cur && cur->kind == EX_STRUCT_SET && !cur->args.empty()) {
-				fields->insert(cur->field_or_callee);
-				cur = cur->args[0];
-				any = true;
+		auto expr_matches_path = [](const ExprPtr &e, const std::string &var, const std::vector<std::string> &path) -> bool {
+			const Expr *cur = e.get();
+			for (size_t k = path.size(); k > 0; k--) {
+				if (!cur || cur->kind != EX_STRUCT_GET || cur->args.size() != 1 || cur->field_or_callee != path[k - 1]) {
+					return false;
+				}
+				cur = cur->args[0].get();
 			}
-			return any && cur && cur->kind == EX_VAR && cur->name == var;
+			return cur != nullptr && cur->kind == EX_VAR && cur->name == var;
 		};
-		auto is_slice_set_chain_for = [](const ExprPtr &e, const std::string &var) -> bool {
-			ExprPtr cur = e;
-			bool any = false;
-			while (cur && cur->kind == EX_SLICE_SET && !cur->args.empty()) {
-				cur = cur->args[0];
-				any = true;
-			}
-			return any && cur && cur->kind == EX_VAR && cur->name == var;
-		};
+		std::function<bool(const ExprPtr &, const std::string &, std::vector<std::string> *, FieldWriteNode *)> record_nested_update =
+			[&](const ExprPtr &rhs, const std::string &var, std::vector<std::string> *path, FieldWriteNode *node) -> bool {
+				if (!rhs || !node) {
+					if (node) node->whole_written = true;
+					return false;
+				}
+				if (rhs->kind == EX_STRUCT_SET && rhs->args.size() == 2) {
+					bool base_ok = false;
+					if (expr_matches_path(rhs->args[0], var, *path)) {
+						base_ok = true;
+					} else if (rhs->args[0] && rhs->args[0]->kind == EX_STRUCT_SET) {
+						base_ok = record_nested_update(rhs->args[0], var, path, node);
+					}
+					if (base_ok) {
+						const std::string &fname = rhs->field_or_callee;
+						path->push_back(fname);
+						record_nested_update(rhs->args[1], var, path, &node->children[fname]);
+						path->pop_back();
+						return true;
+					}
+				}
+				if (rhs->kind == EX_SLICE_SET && rhs->args.size() == 3) {
+					ExprPtr base = rhs->args[0];
+					while (base && base->kind == EX_SLICE_SET && base->args.size() == 3) {
+						base = base->args[0];
+					}
+					if (expr_matches_path(base, var, *path)) {
+						node->slice_elem_only = true;
+						return true;
+					}
+				}
+				node->whole_written = true;
+				return false;
+			};
 		std::function<void(const std::vector<StmtPtr> &, LoopWriteInfo *)> analyze_loop_writes =
 			[&](const std::vector<StmtPtr> &list, LoopWriteInfo *info) {
 				for (size_t i = 0; i < list.size(); i++) {
@@ -1150,26 +1236,18 @@ struct VcGenerator {
 					case ST_ASSIGN: {
 						const std::string &tv = st_i->target_var;
 						if (tv.empty()) break;
-						std::unordered_set<std::string> flds;
-						if (is_struct_set_chain_for(st_i->expr, tv, &flds)) {
-							for (std::unordered_set<std::string>::const_iterator fit = flds.begin(); fit != flds.end(); ++fit) {
-								info->written_fields[tv].insert(*fit);
-							}
-						} else if (is_slice_set_chain_for(st_i->expr, tv)) {
-							info->slice_elem_only.insert(tv);
-						} else {
-							info->whole_written.insert(tv);
-						}
+						std::vector<std::string> path;
+						record_nested_update(st_i->expr, tv, &path, &info->vars[tv]);
 						break;
 					}
 					case ST_HAVOC:
 					case ST_SORT:
-						if (!st_i->target_var.empty()) info->whole_written.insert(st_i->target_var);
+						if (!st_i->target_var.empty()) info->vars[st_i->target_var].whole_written = true;
 						break;
 					case ST_CALL: {
 						const Func *cf = prog.find_func(st_i->callee);
 						for (size_t ri = 0; ri < st_i->call_rets.size(); ri++) {
-							if (!st_i->call_rets[ri].empty()) info->whole_written.insert(st_i->call_rets[ri]);
+							if (!st_i->call_rets[ri].empty()) info->vars[st_i->call_rets[ri]].whole_written = true;
 						}
 						std::unordered_set<std::string> field_framed_vars;
 						if (cf && !cf->is_pure) {
@@ -1183,20 +1261,21 @@ struct VcGenerator {
 									if (cf->modifies_fields[mfi].first == cp.name) mf.insert(cf->modifies_fields[mfi].second);
 								}
 								if (!mf.empty() && !whole_m) {
+									FieldWriteNode &vn = info->vars[cv];
 									for (std::unordered_set<std::string>::const_iterator fit = mf.begin(); fit != mf.end(); ++fit) {
-										info->written_fields[cv].insert(*fit);
+										vn.children[*fit].whole_written = true;
 									}
 									field_framed_vars.insert(cv);
 								} else if (cp.is_mut_ref || whole_m) {
-									info->whole_written.insert(cv);
+									info->vars[cv].whole_written = true;
 								} else if (unwrap_ref(cp.type).kind == TY_SLICE && cp.mutates_slice) {
-									info->slice_elem_only.insert(cv);
+									info->vars[cv].slice_elem_only = true;
 								}
 							}
 						}
 						for (size_t mi = 0; mi < st_i->modified_vars.size(); mi++) {
 							if (!st_i->modified_vars[mi].empty() && field_framed_vars.count(st_i->modified_vars[mi]) == 0) {
-								info->whole_written.insert(st_i->modified_vars[mi]);
+								info->vars[st_i->modified_vars[mi]].whole_written = true;
 							}
 						}
 						break;
@@ -1219,33 +1298,42 @@ struct VcGenerator {
 		analyze_loop_writes(s->body, &write_info);
 		VarEnv pre_loop_env = st->var_env;
 
-		auto apply_loop_frame = [&](SymState *dst, const std::string &mv, const Type &mt, const ExprPtr &new_v) {
-			if (!new_v || write_info.whole_written.count(mv) > 0) return;
-			VarEnv::const_iterator pit = pre_loop_env.find(mv);
-			if (pit == pre_loop_env.end() || !pit->second) return;
-			ExprPtr pre_v = pit->second;
-			const Type &ut = unwrap_ref(mt.kind != TY_UNIT ? mt : new_v->type);
-			if (ut.kind == TY_STRUCT) {
-				std::unordered_map<std::string, std::unordered_set<std::string>>::const_iterator wfit = write_info.written_fields.find(mv);
-				if (wfit != write_info.written_fields.end() && !wfit->second.empty()) {
+		std::function<void(SymState *, const ExprPtr &, const ExprPtr &, const Type &, const FieldWriteNode &)> apply_loop_frame_node =
+			[&](SymState *dst, const ExprPtr &pre_v, const ExprPtr &new_v, const Type &mt, const FieldWriteNode &node) {
+				if (!pre_v || !new_v || node.whole_written) return;
+				const Type &ut = unwrap_ref(mt.kind != TY_UNIT ? mt : new_v->type);
+				if (ut.kind == TY_STRUCT && !node.children.empty()) {
 					const StructDef *sd = prog.find_struct(ut.name);
 					if (sd) {
 						for (size_t fi = 0; fi < sd->fields.size(); fi++) {
 							const FieldDef &fd = sd->fields[fi];
-							if (wfit->second.count(fd.name) > 0) continue;
-							if (!is_field_needed_for_frame(sd->name, fd.name)) continue;
-							ExprPtr nf = make_struct_get(new_v, fd.name, fd.type, eff_pos);
-							ExprPtr pf = make_struct_get(pre_v, fd.name, fd.type, eff_pos);
-							dst->add_assume(make_binary(BOP_EQ, nf, pf, Type::make_bool(), false, eff_pos));
+							std::unordered_map<std::string, FieldWriteNode>::const_iterator cit = node.children.find(fd.name);
+							if (cit == node.children.end()) {
+								if (!is_field_needed_for_frame(sd->name, fd.name)) continue;
+								ExprPtr nf = make_struct_get(new_v, fd.name, fd.type, eff_pos);
+								ExprPtr pf = make_struct_get(pre_v, fd.name, fd.type, eff_pos);
+								dst->add_assume(make_binary(BOP_EQ, nf, pf, Type::make_bool(), false, eff_pos));
+							} else if (!cit->second.whole_written) {
+								ExprPtr nf = make_struct_get(new_v, fd.name, fd.type, eff_pos);
+								ExprPtr pf = make_struct_get(pre_v, fd.name, fd.type, eff_pos);
+								apply_loop_frame_node(dst, pf, nf, fd.type, cit->second);
+							}
 						}
 					}
+				} else if ((ut.kind == TY_SLICE || ut.kind == TY_DYN_ARRAY) && node.slice_elem_only) {
+					dst->add_assume(make_binary(BOP_EQ, make_slice_len(new_v, eff_pos), make_slice_len(pre_v, eff_pos), Type::make_bool(), false, eff_pos));
+					if (ut.kind == TY_DYN_ARRAY) {
+						dst->add_assume(make_binary(BOP_EQ, make_slice_cap(new_v, eff_pos), make_slice_cap(pre_v, eff_pos), Type::make_bool(), false, eff_pos));
+					}
 				}
-			} else if ((ut.kind == TY_SLICE || ut.kind == TY_DYN_ARRAY) && write_info.slice_elem_only.count(mv) > 0) {
-				dst->add_assume(make_binary(BOP_EQ, make_slice_len(new_v, eff_pos), make_slice_len(pre_v, eff_pos), Type::make_bool(), false, eff_pos));
-				if (ut.kind == TY_DYN_ARRAY) {
-					dst->add_assume(make_binary(BOP_EQ, make_slice_cap(new_v, eff_pos), make_slice_cap(pre_v, eff_pos), Type::make_bool(), false, eff_pos));
-				}
-			}
+			};
+		auto apply_loop_frame = [&](SymState *dst, const std::string &mv, const Type &mt, const ExprPtr &new_v) {
+			if (!new_v) return;
+			std::unordered_map<std::string, FieldWriteNode>::const_iterator wit = write_info.vars.find(mv);
+			if (wit == write_info.vars.end() || wit->second.whole_written) return;
+			VarEnv::const_iterator pit = pre_loop_env.find(mv);
+			if (pit == pre_loop_env.end() || !pit->second) return;
+			apply_loop_frame_node(dst, pit->second, new_v, mt, wit->second);
 		};
 
 		SymState step_st = *st;

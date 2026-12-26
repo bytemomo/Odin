@@ -1,6 +1,7 @@
 #include "smt_z3.hpp"
 
 #include <chrono>
+#include <mutex>
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
@@ -465,8 +466,14 @@ struct SmtEncoder {
 	z3::Ast encoding_fuel_k;
 	z3::FuncDecl encoding_fuel_decl;
 	int app_ak_cached;
+	int numeral_ak_cached;
 	int uninterp_dk_cached;
 	int select_dk_cached;
+	int store_dk_cached;
+	int ite_dk_cached;
+	int zext_dk_cached;
+	int sext_dk_cached;
+	int concat_dk_cached;
 
 	SmtEncoder(const z3::Api &z3api, const Program &p)
 		: api(z3api), prog(p), ctx(nullptr), solver(nullptr), qf_solver(nullptr), params(nullptr),
@@ -474,7 +481,8 @@ struct SmtEncoder {
 		  in_old(false), has_shifted_quant(false), use_field_pruning(false),
 		  fuel_sort(nullptr), fuel_zero(nullptr), fuel_succ(nullptr),
 		  encoding_fuel_body(false), encoding_fuel_k(nullptr), encoding_fuel_decl(nullptr),
-		  app_ak_cached(-1), uninterp_dk_cached(-1), select_dk_cached(-1) {}
+		  app_ak_cached(-1), numeral_ak_cached(-1), uninterp_dk_cached(-1), select_dk_cached(-1),
+		  store_dk_cached(-1), ite_dk_cached(-1), zext_dk_cached(-1), sext_dk_cached(-1), concat_dk_cached(-1) {}
 
 	bool is_recursive_spec(const Func *fn) {
 		if (!fn || !fn->spec_body) return false;
@@ -518,6 +526,67 @@ struct SmtEncoder {
 		return cur;
 	}
 
+	static void get_extra_trigger_probes(
+		const z3::Api &api,
+		int *numeral_ak,
+		int *store_dk,
+		int *ite_dk,
+		int *zext_dk,
+		int *sext_dk,
+		int *concat_dk
+	) {
+		struct ExtraProbeCache {
+			bool ready;
+			int numeral_ak;
+			int store_dk;
+			int ite_dk;
+			int zext_dk;
+			int sext_dk;
+			int concat_dk;
+			ExtraProbeCache()
+				: ready(false), numeral_ak(-1), store_dk(-1), ite_dk(-1),
+				  zext_dk(-1), sext_dk(-1), concat_dk(-1) {}
+		};
+		static std::mutex probe_mu;
+		static ExtraProbeCache cache;
+		std::lock_guard<std::mutex> lk(probe_mu);
+		if (!cache.ready) {
+			z3::Config pcfg = api.mk_config();
+			if (pcfg) {
+				z3::Context pctx = api.mk_context(pcfg);
+				api.del_config(pcfg);
+				if (pctx) {
+					z3::Sort bs = api.mk_bool_sort(pctx);
+					z3::Sort bv1 = api.mk_bv_sort(pctx, 1);
+					z3::Sort arrs = api.mk_array_sort(pctx, bv1, bv1);
+					z3::Ast p = api.mk_fresh_const(pctx, "__trig_p", bs);
+					z3::Ast a = api.mk_fresh_const(pctx, "__trig_a", arrs);
+					z3::Ast k = api.mk_fresh_const(pctx, "__trig_k", bv1);
+					z3::Ast num = api.mk_unsigned_int64(pctx, 0, bv1);
+					z3::Ast sto = api.mk_store(pctx, a, k, k);
+					z3::Ast ite = api.mk_ite(pctx, p, k, k);
+					z3::Ast zex = api.mk_zero_ext(pctx, 1, k);
+					z3::Ast sex = api.mk_sign_ext(pctx, 1, k);
+					z3::Ast cat = api.mk_concat(pctx, k, k);
+					if (num) cache.numeral_ak = api.get_ast_kind(pctx, num);
+					if (sto) cache.store_dk = api.get_decl_kind(pctx, api.get_app_decl(pctx, api.to_app(pctx, sto)));
+					if (ite) cache.ite_dk = api.get_decl_kind(pctx, api.get_app_decl(pctx, api.to_app(pctx, ite)));
+					if (zex) cache.zext_dk = api.get_decl_kind(pctx, api.get_app_decl(pctx, api.to_app(pctx, zex)));
+					if (sex) cache.sext_dk = api.get_decl_kind(pctx, api.get_app_decl(pctx, api.to_app(pctx, sex)));
+					if (cat) cache.concat_dk = api.get_decl_kind(pctx, api.get_app_decl(pctx, api.to_app(pctx, cat)));
+					api.del_context(pctx);
+				}
+			}
+			cache.ready = true;
+		}
+		*numeral_ak = cache.numeral_ak;
+		*store_dk = cache.store_dk;
+		*ite_dk = cache.ite_dk;
+		*zext_dk = cache.zext_dk;
+		*sext_dk = cache.sext_dk;
+		*concat_dk = cache.concat_dk;
+	}
+
 	void ensure_trigger_probes() {
 		if (app_ak_cached >= 0) return;
 		z3::Sort bs = api.mk_bool_sort(ctx);
@@ -534,6 +603,55 @@ struct SmtEncoder {
 		if (sel) {
 			select_dk_cached = api.get_decl_kind(ctx, api.get_app_decl(ctx, api.to_app(ctx, sel)));
 		}
+		get_extra_trigger_probes(
+			api,
+			&numeral_ak_cached,
+			&store_dk_cached,
+			&ite_dk_cached,
+			&zext_dk_cached,
+			&sext_dk_cached,
+			&concat_dk_cached
+		);
+	}
+
+	bool is_direct_index_bvar(z3::Ast arg, z3::Ast bvar) {
+		if (!arg || !bvar) return false;
+		if (arg == bvar) return true;
+		if (api.get_ast_kind(ctx, arg) != app_ak_cached) return false;
+		z3::App app = api.to_app(ctx, arg);
+		int dk = api.get_decl_kind(ctx, api.get_app_decl(ctx, app));
+		unsigned nargs = api.get_app_num_args(ctx, app);
+		if ((dk == zext_dk_cached || dk == sext_dk_cached) && nargs == 1) {
+			return api.get_app_arg(ctx, app, 0) == bvar;
+		}
+		if (dk == concat_dk_cached && nargs == 2) {
+			return api.get_app_arg(ctx, app, 1) == bvar && !ast_contains_var(api.get_app_arg(ctx, app, 0), bvar);
+		}
+		return false;
+	}
+
+	bool is_ground_pattern_base(z3::Ast root, z3::Ast bvar) {
+		if (!root) return false;
+		std::vector<z3::Ast> stk;
+		std::unordered_set<z3::Ast> vis;
+		stk.push_back(root);
+		while (!stk.empty()) {
+			z3::Ast cur = stk.back();
+			stk.pop_back();
+			if (!cur || !vis.insert(cur).second) continue;
+			if (cur == bvar) return false;
+			int ak = api.get_ast_kind(ctx, cur);
+			if (ak == numeral_ak_cached) continue;
+			if (ak != app_ak_cached) return false;
+			z3::App app = api.to_app(ctx, cur);
+			int dk = api.get_decl_kind(ctx, api.get_app_decl(ctx, app));
+			if (dk == select_dk_cached || dk == store_dk_cached || dk == ite_dk_cached) return false;
+			unsigned nargs = api.get_app_num_args(ctx, app);
+			for (unsigned i = 0; i < nargs; i++) {
+				stk.push_back(api.get_app_arg(ctx, app, i));
+			}
+		}
+		return true;
 	}
 
 	bool ast_contains_var(z3::Ast root, z3::Ast target) {
@@ -579,13 +697,19 @@ struct SmtEncoder {
 		ensure_trigger_probes();
 		if (app_ak_cached < 0) return;
 		z3::Sort bool_s = api.mk_bool_sort(ctx);
+		std::vector<std::pair<z3::Ast, z3::Ast>> select_trigs;
+		std::unordered_set<z3::Ast> select_added;
+		std::unordered_set<z3::Ast> shifted_arr_bases;
+		std::vector<z3::Ast> uf_trigs;
+		std::unordered_set<z3::Ast> uf_added;
+		bool has_bvar_in_arr_base = false;
+		bool uf_blocked = false;
 		std::vector<std::pair<z3::Ast, bool>> stk;
 		std::unordered_set<z3::Ast> vis;
-		std::unordered_set<z3::Ast> added;
 		stk.push_back(std::make_pair(root, false));
 		while (!stk.empty()) {
 			z3::Ast cur = stk.back().first;
-			bool inside_trig_app = stk.back().second;
+			bool inside_uf = stk.back().second;
 			stk.pop_back();
 			if (!cur) continue;
 			if (api.get_ast_kind(ctx, cur) != app_ak_cached) continue;
@@ -593,43 +717,64 @@ struct SmtEncoder {
 			z3::FuncDecl d = api.get_app_decl(ctx, app);
 			int dk = api.get_decl_kind(ctx, d);
 			unsigned nargs = api.get_app_num_args(ctx, app);
-			bool is_trig_op = (nargs > 0 && (dk == select_dk_cached || dk == uninterp_dk_cached));
-			if (is_trig_op) {
-				bool has_direct_bvar = false;
-				bool has_complex_bvar = false;
-				bool all_args_atomic = true;
-				for (unsigned i = 0; i < nargs; i++) {
-					z3::Ast arg = api.get_app_arg(ctx, app, i);
-					if (arg == bvar) {
-						has_direct_bvar = true;
+			if (dk == select_dk_cached && nargs == 2) {
+				z3::Ast arr_base = api.get_app_arg(ctx, app, 0);
+				z3::Ast idx_arg = api.get_app_arg(ctx, app, 1);
+				if (ast_contains_var(arr_base, bvar)) {
+					has_bvar_in_arr_base = true;
+				} else if (ast_contains_var(idx_arg, bvar)) {
+					if (is_direct_index_bvar(idx_arg, bvar)) {
+						if (is_ground_pattern_base(arr_base, bvar) &&
+						    select_added.insert(cur).second) {
+							select_trigs.push_back(std::make_pair(cur, arr_base));
+						}
 					} else {
-						if (ast_contains_var(arg, bvar)) {
-							has_complex_bvar = true;
-						}
-						if (!arg || api.get_ast_kind(ctx, arg) != app_ak_cached ||
-						    api.get_app_num_args(ctx, api.to_app(ctx, arg)) != 0) {
-							all_args_atomic = false;
-						}
+						shifted_arr_bases.insert(arr_base);
 					}
 				}
-				if (inside_trig_app && (has_direct_bvar || has_complex_bvar)) {
-					out->clear();
-					return;
+			} else if (dk == uninterp_dk_cached && nargs > 0 && !uf_blocked) {
+				bool has_direct_bvar = false;
+				bool has_complex_bvar = false;
+				bool all_other_ground = true;
+				for (unsigned i = 0; i < nargs; i++) {
+					z3::Ast arg = api.get_app_arg(ctx, app, i);
+					if (is_direct_index_bvar(arg, bvar)) {
+						has_direct_bvar = true;
+					} else if (ast_contains_var(arg, bvar)) {
+						has_complex_bvar = true;
+					} else if (!is_ground_pattern_base(arg, bvar)) {
+						all_other_ground = false;
+					}
 				}
-				if (has_complex_bvar) {
-					out->clear();
-					return;
-				}
-				if (has_direct_bvar && all_args_atomic && api.get_sort(ctx, cur) != bool_s &&
-				    added.insert(cur).second && out->size() < 2) {
-					out->push_back(cur);
+				if (inside_uf && (has_direct_bvar || has_complex_bvar)) {
+					uf_blocked = true;
+				} else if (has_complex_bvar) {
+					uf_blocked = true;
+				} else if (has_direct_bvar && all_other_ground && api.get_sort(ctx, cur) != bool_s &&
+				           uf_added.insert(cur).second && uf_trigs.size() < 2) {
+					uf_trigs.push_back(cur);
 				}
 			}
 			if (!vis.insert(cur).second) continue;
-			bool child_inside = inside_trig_app || is_trig_op;
+			bool child_inside_uf = inside_uf || (dk == uninterp_dk_cached && nargs > 0);
 			for (unsigned i = 0; i < nargs; i++) {
-				stk.push_back(std::make_pair(api.get_app_arg(ctx, app, i), child_inside));
+				stk.push_back(std::make_pair(api.get_app_arg(ctx, app, i), child_inside_uf));
 			}
+		}
+		if (has_bvar_in_arr_base || !shifted_arr_bases.empty() || uf_blocked) {
+			out->clear();
+			return;
+		}
+		std::vector<z3::Ast> filtered_select;
+		for (size_t i = 0; i < select_trigs.size() && filtered_select.size() < 4; i++) {
+			filtered_select.push_back(select_trigs[i].first);
+		}
+		if (!filtered_select.empty()) {
+			*out = std::move(filtered_select);
+			return;
+		}
+		if (!uf_trigs.empty()) {
+			*out = std::move(uf_trigs);
 		}
 	}
 
@@ -736,10 +881,31 @@ struct SmtEncoder {
 			break;
 		case EX_STRUCT_GET:
 			if (e->args.size() >= 1 && e->args[0]) {
-				const Type &bt = unwrap_ref(e->args[0]->type);
+				ExprPtr base = e->args[0];
+				while (base && base->kind == EX_STRUCT_SET && base->args.size() == 2) {
+					if (base->field_or_callee == e->field_or_callee) {
+						analyze_expr_rec(base->args[1], pol, vis);
+						return;
+					}
+					base = base->args[0];
+				}
+				const Type &bt = unwrap_ref(base->type);
 				if (bt.kind == TY_STRUCT) {
 					used_struct_fields[bt.name].insert(e->field_or_callee);
 				}
+				analyze_expr_rec(base, 0, vis);
+				return;
+			}
+			break;
+		case EX_SLICE_LEN:
+		case EX_SLICE_CAP:
+			if (e->args.size() >= 1 && e->args[0]) {
+				ExprPtr base = e->args[0];
+				while (base && base->kind == EX_SLICE_SET && base->args.size() == 3) {
+					base = base->args[0];
+				}
+				analyze_expr_rec(base, 0, vis);
+				return;
 			}
 			break;
 		case EX_SLICE_GET:
@@ -3270,16 +3436,23 @@ struct SmtEncoder {
 				fail("EX_STRUCT_GET requires 1 argument");
 				return nullptr;
 			}
+			ExprPtr base_e = e->args[0];
+			while (base_e && base_e->kind == EX_STRUCT_SET && base_e->args.size() == 2) {
+				if (base_e->field_or_callee == e->field_or_callee) {
+					return encode_expr(base_e->args[1]);
+				}
+				base_e = base_e->args[0];
+			}
 			TupleInfo info;
-			if (!get_or_build_tuple(e->args[0]->type, &info)) return nullptr;
-			z3::Ast base = encode_expr(e->args[0]);
+			if (!get_or_build_tuple(base_e->type, &info)) return nullptr;
+			z3::Ast base = encode_expr(base_e);
 			if (!base) return nullptr;
 			for (size_t i = 0; i < info.field_names.size(); i++) {
 				if (info.field_names[i] == e->field_or_callee) {
 					return get_tuple_field(base, info, i);
 				}
 			}
-			fail("unknown struct field '" + e->field_or_callee + "' in " + type_to_string(e->args[0]->type));
+			fail("unknown struct field '" + e->field_or_callee + "' in " + type_to_string(base_e->type));
 			return nullptr;
 		}
 		case EX_STRUCT_SET: {
@@ -3336,14 +3509,18 @@ struct SmtEncoder {
 				fail("EX_SLICE_LEN requires 1 argument");
 				return nullptr;
 			}
-			const Type &st = unwrap_ref(e->args[0]->type);
+			ExprPtr base_e = e->args[0];
+			while (base_e && base_e->kind == EX_SLICE_SET && base_e->args.size() == 3) {
+				base_e = base_e->args[0];
+			}
+			const Type &st = unwrap_ref(base_e->type);
 			if (st.kind == TY_FIXED_ARRAY) {
 				z3::Ast len64 = mk_bv_u64(st.array_len, 64);
 				return encode_cast(len64, Type::make_bv(64, true), e->type);
 			}
 			TupleInfo info;
 			if (!get_or_build_tuple(st, &info)) return nullptr;
-			z3::Ast s = encode_expr(e->args[0]);
+			z3::Ast s = encode_expr(base_e);
 			if (!s) return nullptr;
 			z3::Ast len_ast = get_tuple_field(s, info, 0);
 			return encode_cast(len_ast, Type::make_bv(64, true), e->type);
@@ -3353,14 +3530,18 @@ struct SmtEncoder {
 				fail("EX_SLICE_CAP requires 1 argument");
 				return nullptr;
 			}
-			const Type &st = unwrap_ref(e->args[0]->type);
+			ExprPtr base_e = e->args[0];
+			while (base_e && base_e->kind == EX_SLICE_SET && base_e->args.size() == 3) {
+				base_e = base_e->args[0];
+			}
+			const Type &st = unwrap_ref(base_e->type);
 			if (st.kind == TY_FIXED_ARRAY) {
 				z3::Ast len64 = mk_bv_u64(st.array_len, 64);
 				return encode_cast(len64, Type::make_bv(64, true), e->type);
 			}
 			TupleInfo info;
 			if (!get_or_build_tuple(st, &info)) return nullptr;
-			z3::Ast s = encode_expr(e->args[0]);
+			z3::Ast s = encode_expr(base_e);
 			if (!s) return nullptr;
 			size_t cap_idx = (st.kind == TY_DYN_ARRAY) ? 1 : 0;
 			z3::Ast cap_ast = get_tuple_field(s, info, cap_idx);
