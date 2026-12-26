@@ -29,15 +29,18 @@ Val :: union {
 	Span,
 }
 
-is_even :: proc(x: u64) -> bool where #pure {
+@(pure)
+is_even :: proc(x: u64) -> bool {
 	return (x & 1) == 0
 }
 
-spans_non_empty_and_ordered :: proc(xs: []Span) -> bool where #pure {
+@(pure)
+spans_non_empty_and_ordered :: proc(xs: []Span) -> bool {
 	return len(xs) > 0 && xs[0].start <= xs[0].end
 }
 
-known_bits_contains :: proc(kb: Known_Bits, x: u64) -> bool where #pure {
+@(pure)
+known_bits_contains :: proc(kb: Known_Bits, x: u64) -> bool {
 	return (x & kb.known_ones) == kb.known_ones && (~x & kb.known_zeros) == kb.known_zeros
 }
 

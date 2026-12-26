@@ -2098,7 +2098,7 @@ struct VcGenerator {
 				ob.kind = OB_DECREASES;
 				ob.pos = cpos;
 				ob.proc_name = proc_display_name();
-				ob.label = "recursive #pure procedure requires #decreases termination measure";
+				ob.label = "recursive @(pure) procedure requires #decreases termination measure";
 				emit_vc(ob, make_bool(false, cpos), st);
 			}
 		}

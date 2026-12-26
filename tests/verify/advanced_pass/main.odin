@@ -26,8 +26,8 @@ bump_mut :: proc(p: ^u64) where
 	p^ += 1
 }
 
+@(pure)
 clz_non_zero_u128 :: proc(x: u128) -> (n: uint) where
-	#pure,
 	#pre  x != 0,
 	#post n <= 127
 {
@@ -38,14 +38,14 @@ ghost_tracking :: proc(x: u64) -> (r: u64) where
 	#pre  x < 1000,
 	#post r == x + 2
 {
-	#ghost start := x
+	@(ghost) start := x
 	y := x + 1
 	#assert y == start + 1
 	return y + 1
 }
 
+@(trusted)
 trusted_oracle :: proc(x: u64) -> (r: u64) where
-	#trusted,
 	#post r == x
 {
 	return x

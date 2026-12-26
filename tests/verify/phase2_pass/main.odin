@@ -19,8 +19,8 @@ Pair :: struct {
 	b: u64,
 }
 
+@(pure)
 get_value :: proc(fn: ^Mini_Function, id: Valid_Value_Id(fn)) -> (v: u64) where
-	#pure,
 	#post v == fn.values[id]
 {
 	return fn.values[id]
@@ -128,8 +128,8 @@ ptr_alias_switch_and_loop :: proc(tag: u8, n: int) -> (res: u64) where
 	return p^
 }
 
+@(pure)
 poly_clamp_t :: proc($T: typeid, x: T, lo: T, hi: T) -> (r: T) where
-	#pure,
 	#pre lo <= hi,
 	#post r >= lo && r <= hi
 {
@@ -138,8 +138,8 @@ poly_clamp_t :: proc($T: typeid, x: T, lo: T, hi: T) -> (r: T) where
 	return x
 }
 
+@(pure)
 poly_max :: proc(a: $T, b: T) -> (r: T) where
-	#pure,
 	#post r >= a && r >= b && (r == a || r == b)
 {
 	if a >= b do return a
@@ -157,7 +157,8 @@ use_poly :: proc(x: u32, y: i64) -> (u: u32, s: i64) where
 	return u, s
 }
 
-main :: proc() where #trusted {
+@(trusted)
+main :: proc() {
 	fn := Mini_Function{}
 	defer delete(fn.values)
 	ok := add_two_and_read_first(&fn, 11, 22)

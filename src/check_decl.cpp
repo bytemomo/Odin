@@ -509,14 +509,7 @@ gb_internal void check_type_decl(CheckerContext *ctx, Entity *e, Ast *init_expr,
 
 	e->TypeName.is_type_alias = !is_distinct;
 
-	if (VerifyClauseList *vcl = verify_get_type_clauses(base)) {
-		verify_set_type_clauses(named, vcl);
-		verify_set_entity_clauses(e, vcl);
-	}
-	if (VerifyDepType *vdt = verify_get_type_dep_type(base)) {
-		verify_set_type_dep_type(named, vdt);
-		verify_set_entity_dep_type(e, vdt);
-	}
+	verify_check_type_decl_meta(ctx, e, decl, base, named);
 
 	if (decl->type_expr != nullptr) {
 		Type *t = check_type(ctx, decl->type_expr);
@@ -1387,7 +1380,7 @@ gb_internal void check_proc_decl(CheckerContext *ctx, Entity *e, DeclInfo *d) {
 	}
 	e->type = proc_type;
 	ast_node(pl, ProcLit, d->proc_lit);
-	verify_check_proc_decl_meta(ctx, e, d->proc_lit);
+	verify_check_proc_decl_meta(ctx, e, d);
 
 	check_open_scope(ctx, pl->type);
 	defer (check_close_scope(ctx));
@@ -1439,7 +1432,7 @@ gb_internal void check_proc_decl(CheckerContext *ctx, Entity *e, DeclInfo *d) {
 		check_decl_attributes(ctx, d->attributes, proc_decl_attribute, &ac);
 	}
 
-	verify_check_proc_clauses(ctx, e, d->proc_lit);
+	verify_check_proc_clauses(ctx, e, d);
 
 	if (ac.test) {
 		e->flags |= EntityFlag_Test;
@@ -1796,6 +1789,7 @@ gb_internal void check_global_variable_decl(CheckerContext *ctx, Entity *e, Ast 
 	GB_ASSERT(decl == ctx->decl);
 	if (decl != nullptr) {
 		check_decl_attributes(ctx, decl->attributes, var_decl_attribute, &ac);
+		verify_check_global_var_meta(ctx, e, decl);
 	}
 
 	if (ac.require_declaration) {

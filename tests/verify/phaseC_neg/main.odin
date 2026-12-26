@@ -24,9 +24,8 @@ bad_known_bits_and :: proc(a, b: Known_Bits) -> (r: Known_Bits) where
 	}
 }
 
-rec_no_decreases :: #pure proc(n: u64) -> u64 where
-	#wrapping
-{
+@(pure, wrapping)
+rec_no_decreases :: proc(n: u64) -> u64 {
 	if n == 0 {
 		return 0
 	}
@@ -37,17 +36,16 @@ bad_rec_no_decreases :: proc() {
 	assert(rec_no_decreases(1) == 1)
 }
 
-bad_ghost_rec_no_decreases :: #ghost #pure proc(n: u64) -> u64 where
-	#wrapping
-{
+@(ghost, pure, wrapping)
+bad_ghost_rec_no_decreases :: proc(n: u64) -> u64 {
 	if n == 0 {
 		return 0
 	}
 	return 1 + bad_ghost_rec_no_decreases(n - 1)
 }
 
-bad_rec_bad_decreases :: #pure proc(n: u64) -> u64 where
-	#wrapping,
+@(pure, wrapping)
+bad_rec_bad_decreases :: proc(n: u64) -> u64 where
 	#decreases n
 {
 	if n == 0 {
@@ -56,11 +54,10 @@ bad_rec_bad_decreases :: #pure proc(n: u64) -> u64 where
 	return 1 + bad_rec_bad_decreases(n)
 }
 
-sum_zero_fuel :: #pure proc(n: u64) -> u64 where
-	#wrapping,
+@(pure, wrapping, fuel=0)
+sum_zero_fuel :: proc(n: u64) -> u64 where
 	#pre n <= 10,
-	#decreases n,
-	#fuel(0)
+	#decreases n
 {
 	if n == 0 {
 		return 0
@@ -72,7 +69,8 @@ bad_fuel_zero :: proc() {
 	assert(sum_zero_fuel(1) == 1)
 }
 
-secret_hidden :: #opaque #pure proc(x: u64) -> u64 where
+@(opaque, pure)
+secret_hidden :: proc(x: u64) -> u64 where
 	#pre x <= 100
 {
 	return x * 3 + 1
@@ -99,8 +97,8 @@ Node :: struct {
 	rhs:  int,
 }
 
-eval_node :: #ghost #pure proc(arena: []Node, id: int) -> u64 where
-	#wrapping,
+@(ghost, pure, wrapping)
+eval_node :: proc(arena: []Node, id: int) -> u64 where
 	#pre id >= 0 && id < len(arena),
 	#pre #forall k in 0 ..< len(arena):
 		(arena[k].kind == .Add => (arena[k].lhs >= 0 && arena[k].lhs < k && arena[k].rhs >= 0 && arena[k].rhs < k)),
@@ -113,8 +111,8 @@ eval_node :: #ghost #pure proc(arena: []Node, id: int) -> u64 where
 	return eval_node(arena, n.lhs) + eval_node(arena, n.rhs)
 }
 
+@(wrapping)
 bad_simplify_node :: proc(arena: []Node, id: int) -> (res: int) where
-	#wrapping,
 	#pre len(arena) == 2 && id == 1,
 	#pre arena[0].kind == .Const && arena[1].kind == .Add && arena[1].lhs == 0 && arena[1].rhs == 0,
 	#pre arena[0].val == 1,

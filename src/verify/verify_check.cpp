@@ -61,6 +61,8 @@ gb_internal bool verify_is_pure_builtin(BuiltinProcId id) {
 	}
 }
 
+gb_internal bool verify_attrs_have_name(Array<Ast *> const &attributes, String target);
+
 gb_internal bool verify_is_pure_callee(Entity *e) {
 	if (e == nullptr) {
 		return false;
@@ -81,6 +83,10 @@ gb_internal bool verify_is_pure_callee(Entity *e) {
 		if (acl != nullptr && acl->is_pure) {
 			return true;
 		}
+	}
+	if (e->decl_info != nullptr && verify_file_enabled(e->file) &&
+	    verify_attrs_have_name(e->decl_info->attributes, str_lit("pure"))) {
+		return true;
 	}
 	return false;
 }
@@ -168,7 +174,7 @@ gb_internal void verify_check_purity_expr(Ast *node) {
 			} else {
 				Entity *callee = entity_of_node(proc);
 				if (callee != nullptr && !verify_is_pure_callee(callee)) {
-					error(node, "Impure procedure '%.*s' cannot be called inside a verification clause; mark it '#pure' or '#ghost #pure'", LIT(callee->token.string));
+					error(node, "Impure procedure '%.*s' cannot be called inside a verification clause; mark it '@(pure)' or '@(ghost, pure)'", LIT(callee->token.string));
 				}
 			}
 		}
@@ -847,17 +853,222 @@ gb_internal void verify_check_struct_clauses(CheckerContext *c, Ast *struct_node
 	}
 }
 
-gb_internal void verify_check_proc_decl_meta(CheckerContext *c, Entity *e, Ast *proc_lit) {
-	gb_unused(c);
-	if (e == nullptr || proc_lit == nullptr) {
+gb_internal AstFile *verify_checker_file(CheckerContext *c) {
+	if (c == nullptr) return nullptr;
+	if (c->file != nullptr) return c->file;
+	if (c->scope != nullptr) return c->scope->file;
+	return nullptr;
+}
+
+gb_internal bool verify_extract_attr_elem(Ast *elem, String *name_out, Ast **value_out) {
+	if (elem == nullptr) return false;
+	*name_out = {};
+	*value_out = nullptr;
+	switch (elem->kind) {
+	case Ast_Ident:
+		*name_out = elem->Ident.token.string;
+		return true;
+	case Ast_Implicit:
+		*name_out = elem->Implicit.string;
+		return true;
+	case Ast_FieldValue:
+		if (elem->FieldValue.field != nullptr) {
+			if (elem->FieldValue.field->kind == Ast_Ident) {
+				*name_out = elem->FieldValue.field->Ident.token.string;
+			} else if (elem->FieldValue.field->kind == Ast_Implicit) {
+				*name_out = elem->FieldValue.field->Implicit.string;
+			} else {
+				return false;
+			}
+			*value_out = elem->FieldValue.value;
+			return true;
+		}
+		return false;
+	}
+	return false;
+}
+
+gb_internal bool verify_check_proc_attribute(CheckerContext *c, Ast *elem, String name, Ast *value) {
+	if (!verify_file_enabled(verify_checker_file(c))) {
+		return false;
+	}
+	if (name == "pure" || name == "ghost" || name == "trusted" ||
+	    name == "opaque" || name == "wrapping" || name == "no_overflow") {
+		if (value != nullptr) {
+			error(value, "Expected no value for '%.*s'", LIT(name));
+		}
+		return true;
+	}
+	if (name == "fuel") {
+		if (value == nullptr) {
+			error(elem, "'fuel' attribute requires a constant non-negative integer value, e.g. @(fuel=5)");
+			return true;
+		}
+		ExactValue ev = check_decl_attribute_value(c, value);
+		if (ev.kind != ExactValue_Integer) {
+			error(value, "'fuel' attribute requires a constant non-negative integer");
+		} else {
+			i64 fv = exact_value_to_i64(ev);
+			if (ev.value_integer.sign != 0 || ev.value_integer.used > 1 || fv < 0 || fv > 32) {
+				error(value, "'fuel' attribute value must be between 0 and 32");
+			}
+		}
+		return true;
+	}
+	return false;
+}
+
+gb_internal bool verify_check_var_attribute(CheckerContext *c, Ast *elem, String name, Ast *value) {
+	if (!verify_file_enabled(verify_checker_file(c))) {
+		return false;
+	}
+	if (name == "ghost") {
+		if (value != nullptr) {
+			error(value, "Expected no value for '%.*s'", LIT(name));
+		}
+		return true;
+	}
+	return false;
+}
+
+gb_internal bool verify_check_type_attribute(CheckerContext *c, Ast *elem, String name, Ast *value) {
+	if (!verify_file_enabled(verify_checker_file(c))) {
+		return false;
+	}
+	if (name == "ghost" || name == "wrapping" || name == "no_overflow" ||
+	    name == "trusted" || name == "opaque") {
+		if (value != nullptr) {
+			error(value, "Expected no value for '%.*s'", LIT(name));
+		}
+		return true;
+	}
+	return false;
+}
+
+gb_internal bool verify_attrs_have_name(Array<Ast *> const &attributes, String target) {
+	for (Ast *attr : attributes) {
+		if (attr == nullptr || attr->kind != Ast_Attribute) continue;
+		for (Ast *elem : attr->Attribute.elems) {
+			String name = {};
+			Ast *value = nullptr;
+			if (verify_extract_attr_elem(elem, &name, &value) && name == target) {
+				return true;
+			}
+		}
+	}
+	return false;
+}
+
+gb_internal void verify_apply_decl_attributes(AstFile *vf, Array<Ast *> const &attributes, VerifyClauseList **cl_inout, bool resolve_values) {
+	if (!verify_file_enabled(vf) || attributes.count == 0) {
 		return;
 	}
-	VerifyClauseList *cl = verify_get_ast_clauses(proc_lit);
+	auto ensure_cl = [&]() -> VerifyClauseList * {
+		if (*cl_inout == nullptr) {
+			*cl_inout = permanent_alloc_item<VerifyClauseList>();
+			array_init(&(*cl_inout)->items, permanent_allocator());
+		}
+		return *cl_inout;
+	};
+	Ast *conflict_elem = nullptr;
+	for (Ast *attr : attributes) {
+		if (attr == nullptr || attr->kind != Ast_Attribute) continue;
+		for (Ast *elem : attr->Attribute.elems) {
+			String name = {};
+			Ast *value = nullptr;
+			if (!verify_extract_attr_elem(elem, &name, &value)) continue;
+			if (name == "pure") {
+				ensure_cl()->is_pure = true;
+			} else if (name == "ghost") {
+				ensure_cl()->is_ghost = true;
+			} else if (name == "trusted") {
+				VerifyClauseList *cl = ensure_cl();
+				cl->is_trusted = true;
+				cl->trusted_token = ast_token(elem);
+			} else if (name == "opaque") {
+				ensure_cl()->is_opaque = true;
+			} else if (name == "wrapping") {
+				ensure_cl()->is_wrapping = true;
+				conflict_elem = elem;
+			} else if (name == "no_overflow") {
+				ensure_cl()->is_no_overflow = true;
+				conflict_elem = elem;
+			} else if (name == "fuel") {
+				VerifyClauseList *cl = ensure_cl();
+				cl->has_fuel = true;
+				if (resolve_values && value != nullptr && value->tav.mode == Addressing_Constant &&
+				    value->tav.value().kind == ExactValue_Integer) {
+					ExactValue ev = value->tav.value();
+					i64 fv = exact_value_to_i64(ev);
+					if (ev.value_integer.sign == 0 && ev.value_integer.used <= 1 && fv >= 0 && fv <= 32) {
+						cl->fuel = (u32)fv;
+					}
+				}
+			}
+		}
+	}
+	if (resolve_values && *cl_inout != nullptr && (*cl_inout)->is_wrapping && (*cl_inout)->is_no_overflow && conflict_elem != nullptr) {
+		error(conflict_elem, "Attributes '@(wrapping)' and '@(no_overflow)' cannot be used together");
+	}
+}
+
+gb_internal void verify_check_type_decl_meta(CheckerContext *c, Entity *e, DeclInfo *decl, Type *base, Type *named) {
+	VerifyClauseList *vcl = verify_get_type_clauses(base);
+	AstFile *vf = (e != nullptr && e->file != nullptr) ? e->file : verify_checker_file(c);
+	if (decl != nullptr && verify_file_enabled(vf)) {
+		verify_apply_decl_attributes(vf, decl->attributes, &vcl, true);
+	}
+	if (vcl != nullptr) {
+		verify_set_type_clauses(named, vcl);
+		verify_set_entity_clauses(e, vcl);
+		if (vcl->is_ghost) {
+			verify_set_entity_ghost(e);
+		}
+	}
+	if (VerifyDepType *vdt = verify_get_type_dep_type(base)) {
+		verify_set_type_dep_type(named, vdt);
+		verify_set_entity_dep_type(e, vdt);
+	}
+}
+
+gb_internal void verify_check_local_var_meta(CheckerContext *c, Ast *node, Entity **entities, isize entity_count) {
+	if (node == nullptr || node->kind != Ast_ValueDecl || !verify_file_enabled(verify_checker_file(c))) {
+		return;
+	}
+	if (verify_attrs_have_name(node->ValueDecl.attributes, str_lit("ghost"))) {
+		verify_set_ast_ghost(node);
+		for (isize i = 0; i < entity_count; i++) {
+			if (entities[i] != nullptr) {
+				verify_set_entity_ghost(entities[i]);
+			}
+		}
+	}
+}
+
+gb_internal void verify_check_global_var_meta(CheckerContext *c, Entity *e, DeclInfo *decl) {
+	AstFile *vf = (e != nullptr && e->file != nullptr) ? e->file : verify_checker_file(c);
+	if (e == nullptr || decl == nullptr || !verify_file_enabled(vf)) {
+		return;
+	}
+	if (verify_attrs_have_name(decl->attributes, str_lit("ghost"))) {
+		verify_set_entity_ghost(e);
+	}
+}
+
+gb_internal void verify_check_proc_decl_meta(CheckerContext *c, Entity *e, DeclInfo *d) {
+	if (e == nullptr || d == nullptr || d->proc_lit == nullptr) {
+		return;
+	}
+	AstFile *vf = e->file != nullptr ? e->file : verify_checker_file(c);
+	VerifyClauseList *cl = verify_get_ast_clauses(d->proc_lit);
+	verify_apply_decl_attributes(vf, d->attributes, &cl, false);
 	if (cl != nullptr) {
 		verify_set_entity_clauses(e, cl);
+		verify_set_ast_clauses(d->proc_lit, cl);
 	}
-	if (verify_is_ghost_ast(proc_lit) || (cl != nullptr && cl->is_ghost)) {
+	if (verify_is_ghost_ast(d->proc_lit) || (cl != nullptr && cl->is_ghost)) {
 		verify_set_entity_ghost(e);
+		verify_set_ast_ghost(d->proc_lit);
 	}
 }
 
@@ -875,13 +1086,24 @@ gb_internal void verify_insert_tuple_binders(Scope *scope, Type *tuple_type) {
 	}
 }
 
-gb_internal void verify_check_proc_clauses(CheckerContext *c, Entity *e, Ast *proc_lit) {
-	if (c == nullptr || e == nullptr || proc_lit == nullptr) {
+gb_internal void verify_check_proc_clauses(CheckerContext *c, Entity *e, DeclInfo *d) {
+	if (c == nullptr || e == nullptr || d == nullptr || d->proc_lit == nullptr) {
 		return;
 	}
-	VerifyClauseList *cl = verify_get_ast_clauses(proc_lit);
+	Ast *proc_lit = d->proc_lit;
+	AstFile *vf = e->file != nullptr ? e->file : verify_checker_file(c);
+	VerifyClauseList *cl = verify_get_entity_clauses(e);
+	if (cl == nullptr) {
+		cl = verify_get_ast_clauses(proc_lit);
+	}
+	verify_apply_decl_attributes(vf, d->attributes, &cl, true);
 	if (cl != nullptr) {
 		verify_set_entity_clauses(e, cl);
+		verify_set_ast_clauses(proc_lit, cl);
+		if (cl->is_ghost) {
+			verify_set_entity_ghost(e);
+			verify_set_ast_ghost(proc_lit);
+		}
 	}
 
 	Type *proc_type = e->type != nullptr ? base_type(e->type) : nullptr;
@@ -963,29 +1185,7 @@ gb_internal void verify_check_proc_clauses(CheckerContext *c, Entity *e, Ast *pr
 				break;
 			}
 			case VerifyClause_Refine:
-			case VerifyClause_NoOverflow:
-			case VerifyClause_Wrapping:
-			case VerifyClause_Trusted:
-			case VerifyClause_Pure:
-			case VerifyClause_Ghost:
 			case VerifyClause_Oom:
-			case VerifyClause_Opaque:
-				break;
-			case VerifyClause_Fuel:
-				if (item.expr != nullptr) {
-					Operand fo = {};
-					check_expr_base(&pre_ctx, &fo, item.expr, nullptr);
-					if (fo.mode != Addressing_Constant || fo.value.kind != ExactValue_Integer) {
-						error(item.expr, "#fuel requires a constant non-negative integer");
-					} else {
-						i64 fv = exact_value_to_i64(fo.value);
-						if (fv < 0 || fv > 32) {
-							error(item.expr, "#fuel value must be between 0 and 32");
-						} else {
-							cl->fuel = (u32)fv;
-						}
-					}
-				}
 				break;
 			}
 		}
@@ -1002,10 +1202,33 @@ gb_internal void verify_clone_poly_proc_meta(CheckerContext *c, Entity *base_ent
 	if (!verify_file_enabled(base_entity->file)) {
 		return;
 	}
-	if (verify_is_ghost_entity(base_entity)) {
+	VerifyClauseList *bcl = verify_get_entity_clauses(base_entity);
+	VerifyClauseList *scl = verify_get_ast_clauses(proc_lit);
+	if (bcl != nullptr) {
+		if (scl == nullptr) {
+			scl = permanent_alloc_item<VerifyClauseList>();
+			array_init(&scl->items, permanent_allocator());
+		}
+		scl->is_wrapping    |= bcl->is_wrapping;
+		scl->is_no_overflow |= bcl->is_no_overflow;
+		scl->is_trusted     |= bcl->is_trusted;
+		scl->is_pure        |= bcl->is_pure;
+		scl->is_ghost       |= bcl->is_ghost;
+		scl->is_opaque      |= bcl->is_opaque;
+		if (bcl->is_trusted && scl->trusted_token.kind == Token_Invalid) {
+			scl->trusted_token = bcl->trusted_token;
+		}
+		if (bcl->has_fuel && !scl->has_fuel) {
+			scl->has_fuel = true;
+			scl->fuel = bcl->fuel;
+		}
+		verify_set_entity_clauses(spec_entity, scl);
+		verify_set_ast_clauses(proc_lit, scl);
+	}
+	if (verify_is_ghost_entity(base_entity) || (scl != nullptr && scl->is_ghost)) {
+		verify_set_entity_ghost(spec_entity);
 		verify_set_ast_ghost(proc_lit);
 	}
-	verify_check_proc_decl_meta(c, spec_entity, proc_lit);
 	CheckerContext sctx = *c;
 	sctx.file = base_entity->file;
 	if (spec_entity->decl_info != nullptr && spec_entity->decl_info->proc != nullptr &&
@@ -1014,7 +1237,9 @@ gb_internal void verify_clone_poly_proc_meta(CheckerContext *c, Entity *base_ent
 	    spec_entity->decl_info->proc->gen_proc_type->Proc.scope != nullptr) {
 		sctx.scope = spec_entity->decl_info->proc->gen_proc_type->Proc.scope;
 	}
-	verify_check_proc_clauses(&sctx, spec_entity, proc_lit);
+	if (spec_entity->decl_info != nullptr) {
+		verify_check_proc_clauses(&sctx, spec_entity, spec_entity->decl_info);
+	}
 }
 
 gb_internal void verify_check_for_clauses(CheckerContext *c, Ast *for_node) {
@@ -1037,9 +1262,6 @@ gb_internal void verify_check_for_clauses(CheckerContext *c, Ast *for_node) {
 		case VerifyClause_Decreases:
 			verify_check_int_clause_expr(&lctx, item.expr, "loop #decreases clause");
 			verify_check_purity_expr(item.expr);
-			break;
-		case VerifyClause_NoOverflow:
-		case VerifyClause_Wrapping:
 			break;
 		default:
 			error(item.token, "Clause '#%.*s' is not valid on a loop", LIT(item.token.string));
@@ -1168,11 +1390,11 @@ gb_internal bool verify_check_verify_expr(CheckerContext *c, Ast *node, Operand 
 			verify_destroy_isolated_decl(&dummy);
 			Entity *re = entity_of_node(unparen_expr(vn->arg0));
 			if (re == nullptr || re->kind != Entity_Procedure) {
-				error(vn->arg0, "#reveal expects a #pure procedure name");
+				error(vn->arg0, "#reveal expects a '@(pure)' procedure name");
 			} else {
 				VerifyClauseList *rcl = verify_get_entity_clauses(re);
 				if (rcl == nullptr || !rcl->is_pure) {
-					error(vn->arg0, "#reveal target '%.*s' must be a #pure procedure", LIT(re->token.string));
+					error(vn->arg0, "#reveal target '%.*s' must be a '@(pure)' procedure", LIT(re->token.string));
 				}
 			}
 		}
@@ -1208,17 +1430,6 @@ gb_internal bool verify_check_verify_expr(CheckerContext *c, Ast *node, Operand 
 			o->mode = Addressing_Value;
 			o->type = t;
 		}
-		o->expr = node;
-		return true;
-	}
-
-	case VerifyExpr_Ghost: {
-		DeclInfo dummy = {};
-		verify_init_isolated_decl(&dummy, c->scope);
-		CheckerContext gctx = *c;
-		gctx.decl = &dummy;
-		check_expr_base(&gctx, o, vn->arg0, type_hint);
-		verify_destroy_isolated_decl(&dummy);
 		o->expr = node;
 		return true;
 	}
@@ -1297,12 +1508,12 @@ gb_internal bool verify_should_skip_codegen_ast(Ast *node) {
 		return true;
 	}
 	VerifyExprNode *vn = verify_get_ast_expr(node);
-	if (vn != nullptr && (vn->kind == VerifyExpr_Assert || vn->kind == VerifyExpr_Assume || vn->kind == VerifyExpr_Ghost || vn->kind == VerifyExpr_Reveal)) {
+	if (vn != nullptr && (vn->kind == VerifyExpr_Assert || vn->kind == VerifyExpr_Assume || vn->kind == VerifyExpr_Reveal)) {
 		return true;
 	}
 	if (node->kind == Ast_ExprStmt && node->ExprStmt.expr != nullptr) {
 		VerifyExprNode *evn = verify_get_ast_expr(node->ExprStmt.expr);
-		if (evn != nullptr && (evn->kind == VerifyExpr_Assert || evn->kind == VerifyExpr_Assume || evn->kind == VerifyExpr_Ghost || evn->kind == VerifyExpr_Reveal)) {
+		if (evn != nullptr && (evn->kind == VerifyExpr_Assert || evn->kind == VerifyExpr_Assume || evn->kind == VerifyExpr_Reveal)) {
 			return true;
 		}
 	}
@@ -1405,7 +1616,7 @@ gb_internal void verify_walk_proc_body(Ast *node, bool check_ghost, bool check_p
 	}
 	VerifyExprNode *vn = verify_get_ast_expr(node);
 	if (vn != nullptr) {
-		if (vn->kind == VerifyExpr_Assert || vn->kind == VerifyExpr_Assume || vn->kind == VerifyExpr_Ghost || vn->kind == VerifyExpr_Reveal) {
+		if (vn->kind == VerifyExpr_Assert || vn->kind == VerifyExpr_Assume || vn->kind == VerifyExpr_Reveal) {
 			return;
 		}
 		return;
@@ -1506,15 +1717,10 @@ gb_internal void verify_walk_proc_body(Ast *node, bool check_ghost, bool check_p
 	case Ast_ProcLit: {
 		VerifyClauseList *pcl = verify_get_ast_clauses(node);
 		if (check_strict && pcl != nullptr && pcl->is_trusted) {
-			bool reported = false;
-			for (VerifyClause const &item : pcl->items) {
-				if (item.kind == VerifyClause_Trusted) {
-					error(item.token, "Clause '#trusted' is forbidden in '#+verify strict' files");
-					reported = true;
-				}
-			}
-			if (!reported) {
-				error(node, "Clause '#trusted' is forbidden in '#+verify strict' files");
+			if (pcl->trusted_token.kind != Token_Invalid) {
+				error(pcl->trusted_token, "Attribute '@(trusted)' is forbidden in '#+verify strict' files");
+			} else {
+				error(node, "Attribute '@(trusted)' is forbidden in '#+verify strict' files");
 			}
 		}
 		bool inner_pure = (pcl != nullptr && pcl->is_pure && !pcl->is_trusted);
@@ -1555,7 +1761,7 @@ gb_internal void verify_walk_proc_body(Ast *node, bool check_ghost, bool check_p
 				if (check_pure) {
 					Entity *be = entity_of_node(proc);
 					if (be != nullptr && be->kind == Entity_Builtin && !verify_is_pure_builtin(cast(BuiltinProcId)be->Builtin.id)) {
-						error(node, "Impure builtin '%.*s' cannot be called inside a '#pure' procedure", LIT(be->token.string));
+						error(node, "Impure builtin '%.*s' cannot be called inside a '@(pure)' procedure", LIT(be->token.string));
 					}
 				}
 			} else {
@@ -1564,10 +1770,10 @@ gb_internal void verify_walk_proc_body(Ast *node, bool check_ghost, bool check_p
 					error(node, "Ghost procedure '%.*s' cannot be called in non-ghost runtime code", LIT(callee->token.string));
 				}
 				if (check_pure && callee == nullptr) {
-					error(node, "Indirect procedure call cannot be used inside a '#pure' procedure");
+					error(node, "Indirect procedure call cannot be used inside a '@(pure)' procedure");
 				}
 				if (check_pure && callee != nullptr && !verify_is_pure_callee(callee) && !verify_is_assert_like_callee(callee)) {
-					error(node, "Impure procedure '%.*s' cannot be called inside a '#pure' procedure", LIT(callee->token.string));
+					error(node, "Impure procedure '%.*s' cannot be called inside a '@(pure)' procedure", LIT(callee->token.string));
 				}
 			}
 		}
@@ -1599,7 +1805,7 @@ gb_internal void verify_walk_proc_body(Ast *node, bool check_ghost, bool check_p
 		for (Ast *lhs : node->AssignStmt.lhs) {
 			if (is_blank_ident(lhs)) continue;
 			if (check_pure && verify_lhs_writes_nonlocal_or_ptr(lhs, proc_scope)) {
-				error(lhs, "Cannot mutate non-local or pointer memory inside a '#pure' procedure");
+				error(lhs, "Cannot mutate non-local or pointer memory inside a '@(pure)' procedure");
 			}
 			verify_walk_proc_body(lhs, check_ghost, check_pure, check_strict, proc_scope);
 		}
@@ -1706,15 +1912,10 @@ gb_internal void verify_check_post_pass(Checker *c) {
 				cl = verify_get_ast_clauses(pl);
 			}
 			if (is_strict && cl != nullptr && cl->is_trusted) {
-				bool reported = false;
-				for (VerifyClause const &item : cl->items) {
-					if (item.kind == VerifyClause_Trusted) {
-						error(item.token, "Clause '#trusted' is forbidden in '#+verify strict' files");
-						reported = true;
-					}
-				}
-				if (!reported) {
-					error(pe->token, "Clause '#trusted' is forbidden in '#+verify strict' files");
+				if (cl->trusted_token.kind != Token_Invalid) {
+					error(cl->trusted_token, "Attribute '@(trusted)' is forbidden in '#+verify strict' files");
+				} else {
+					error(pe->token, "Attribute '@(trusted)' is forbidden in '#+verify strict' files");
 				}
 			}
 			if (pl == nullptr || pl->kind != Ast_ProcLit || pl->ProcLit.body == nullptr) return;
@@ -1724,7 +1925,7 @@ gb_internal void verify_check_post_pass(Checker *c) {
 			if (is_pure && cl != nullptr) {
 				for (VerifyClause const &item : cl->items) {
 					if (item.kind == VerifyClause_Mut || item.kind == VerifyClause_Grows) {
-						error(item.token, "Clause '#%.*s' is not allowed on a '#pure' procedure", LIT(item.token.string));
+						error(item.token, "Clause '#%.*s' is not allowed on a '@(pure)' procedure", LIT(item.token.string));
 					}
 				}
 			}

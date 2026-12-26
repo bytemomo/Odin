@@ -118,7 +118,8 @@ bad_mut_refined :: proc(p: ^NonZero) where
 	p^ = 0
 }
 
-ghost_oom_unhandled :: #ghost proc() where
+@(ghost)
+ghost_oom_unhandled :: proc() where
 	#oom
 {
 	arr: [dynamic]u64

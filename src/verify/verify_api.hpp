@@ -5,6 +5,7 @@
 
 struct Ast;
 struct AstFile;
+struct DeclInfo;
 struct Entity;
 struct Type;
 struct Checker;
@@ -22,14 +23,7 @@ enum VerifyClauseKind : u8 {
 	VerifyClause_Decreases,
 	VerifyClause_Mut,
 	VerifyClause_Grows,
-	VerifyClause_NoOverflow,
-	VerifyClause_Wrapping,
-	VerifyClause_Trusted,
-	VerifyClause_Pure,
-	VerifyClause_Ghost,
 	VerifyClause_Oom,
-	VerifyClause_Opaque,
-	VerifyClause_Fuel,
 };
 
 struct VerifyClause {
@@ -42,6 +36,7 @@ struct VerifyClause {
 struct VerifyClauseList {
 	Token               open;
 	Token               close;
+	Token               trusted_token;
 	Array<VerifyClause> items;
 	bool                is_wrapping;
 	bool                is_no_overflow;
@@ -90,7 +85,6 @@ enum VerifyExprKind : u8 {
 	VerifyExpr_Assert,
 	VerifyExpr_Assume,
 	VerifyExpr_Any,
-	VerifyExpr_Ghost,
 	VerifyExpr_Reveal,
 };
 
@@ -184,26 +178,32 @@ gb_internal bool verify_parse_file_tag(AstFile *f, Token tok, String s);
 gb_internal VerifyClauseList *verify_try_parse_type_refinement(AstFile *f);
 gb_internal void verify_skip_newline_for_where(AstFile *f);
 gb_internal void verify_try_parse_where_clauses(AstFile *f, Token *odin_where_tok, Array<Ast *> *odin_where_clauses, VerifyClauseList **verify_out, bool allow_odin_where);
-gb_internal bool verify_is_dep_type_decl_start(AstFile *f);
-gb_internal VerifyDepType *verify_try_parse_dep_type(AstFile *f);
+gb_internal void verify_parse_trailing_proc_where(AstFile *f, Token *odin_where_tok, Array<Ast *> *odin_where_clauses, VerifyClauseList **verify_out);
+gb_internal void verify_parse_trailing_where(AstFile *f, Ast *node);
+gb_internal VerifyClauseList *verify_parse_for_where(AstFile *f);
+gb_internal bool verify_try_attach_dep_type(AstFile *f, Ast *operand);
+gb_internal bool verify_try_attach_refinement(AstFile *f, Ast *operand);
+gb_internal void verify_hoist_array_refinement(AstFile *f, Ast *arr, Ast *elem);
+gb_internal void verify_hoist_pointer_refinement(AstFile *f, Ast *ptr, Ast *elem);
 gb_internal Ast *verify_try_parse_hash_directive(AstFile *f, Token token, Token name);
 gb_internal Ast *verify_try_parse_stmt_directive(AstFile *f, Token hash_token, Token name);
 gb_internal Ast *verify_try_parse_implies(AstFile *f, Ast *lhs);
-gb_internal bool verify_is_type_refinement_start(AstFile *f);
-gb_internal bool verify_is_assert_expr_form(AstFile *f);
-gb_internal bool verify_clause_list_targets_slice(VerifyClauseList *cl, Ast *elem);
-gb_internal void verify_hoist_pointer_refinement(Ast *ptr, Ast *elem);
-gb_internal void verify_register_slice_parent(Ast *arr, Ast *elem);
 gb_internal Ast *verify_get_slice_parent(Ast *elem);
 gb_internal void verify_rewrite_parametric_type_decl(AstFile *f, Ast **lhs_name, Ast **rhs_val);
 gb_internal bool verify_discover_tree_packages(String root_dir, String *init_out, Array<String> *extra_out);
 
+gb_internal bool verify_check_proc_attribute(CheckerContext *c, Ast *elem, String name, Ast *value);
+gb_internal bool verify_check_var_attribute(CheckerContext *c, Ast *elem, String name, Ast *value);
+gb_internal bool verify_check_type_attribute(CheckerContext *c, Ast *elem, String name, Ast *value);
+gb_internal void verify_check_type_decl_meta(CheckerContext *c, Entity *e, DeclInfo *decl, Type *base, Type *named);
+gb_internal void verify_check_local_var_meta(CheckerContext *c, Ast *node, Entity **entities, isize entity_count);
+gb_internal void verify_check_global_var_meta(CheckerContext *c, Entity *e, DeclInfo *decl);
 gb_internal void verify_check_attach_type_refinement(CheckerContext *c, Ast *type_node, Type *t);
 gb_internal void verify_check_attach_dep_type(CheckerContext *c, Ast *type_node, Type *t);
 gb_internal bool verify_check_dep_type_inst(CheckerContext *c, Ast *call_node, Type **type_out, Type *named_type);
 gb_internal void verify_check_struct_clauses(CheckerContext *c, Ast *struct_node, Type *t);
-gb_internal void verify_check_proc_decl_meta(CheckerContext *c, Entity *e, Ast *proc_lit);
-gb_internal void verify_check_proc_clauses(CheckerContext *c, Entity *e, Ast *proc_lit);
+gb_internal void verify_check_proc_decl_meta(CheckerContext *c, Entity *e, DeclInfo *d);
+gb_internal void verify_check_proc_clauses(CheckerContext *c, Entity *e, DeclInfo *d);
 gb_internal void verify_clone_poly_proc_meta(CheckerContext *c, Entity *base_entity, Entity *spec_entity, Ast *proc_lit);
 gb_internal void verify_check_for_clauses(CheckerContext *c, Ast *for_node);
 gb_internal bool verify_check_verify_expr(CheckerContext *c, Ast *node, struct Operand *o, Type *type_hint);

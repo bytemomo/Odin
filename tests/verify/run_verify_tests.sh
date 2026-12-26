@@ -25,7 +25,7 @@ pass "basic_pass verify"
 "$TMP_DIR/basic_pass_bin"
 pass "basic_pass erasure build & run"
 
-# 3. Positive proofs: advanced_pass (u128, clz, #mut/#old, #ghost, #trusted, Sorted_Intervals binary search)
+# 3. Positive proofs: advanced_pass (u128, clz, #mut/#old, @(ghost), @(trusted), Sorted_Intervals binary search)
 out="$("$ODIN_BIN" verify "$SCRIPT_DIR/advanced_pass" -verify-z3="$Z3_LIB" -verify-no-cache -verify-timeout=5000 2>&1)"
 echo "$out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "advanced_pass failed: $out"
 "$ODIN_BIN" build "$SCRIPT_DIR/advanced_pass" -verify -verify-z3="$Z3_LIB" -verify-no-cache -verify-timeout=5000 -out:"$TMP_DIR/advanced_pass_bin" >/dev/null
@@ -60,17 +60,17 @@ for r in d["results"]:
 ' "$json_out" || fail "neg_bugs JSON validation failed: $json_out"
 pass "neg_bugs JSON schema & concrete models"
 
-# 6. Phase A: #ghost / #pure proc forms, erasure, non-interference, modular vs -verify-transitive, -verify-tree, rlimit cache
+# 6. Phase A: @(ghost) / @(pure) proc forms, erasure, non-interference, modular vs -verify-transitive, -verify-tree, rlimit cache
 cat > "$TMP_DIR/ghost_forms.odin" << 'EOF'
 #+verify
 package ghost_forms
 
-#ghost #pure
+@(ghost, pure)
 is_pos :: proc(x: u64) -> bool {
 	return x > 0
 }
 
-#pure
+@(pure)
 add_one :: proc(x: u64) -> (r: u64) where
 	#pre  x < max(u64),
 	#post r == x + 1
@@ -78,22 +78,25 @@ add_one :: proc(x: u64) -> (r: u64) where
 	return x + 1
 }
 
-#ghost
+@(ghost)
 lemma_pos :: proc(x: u64) where
 	#pre  x < max(u64),
 	#post is_pos(add_one(x))
 {}
 
+@(private="file", ghost)
 clause_ghost_lemma :: proc(x: u64) where
-	#ghost,
 	#post (x ~ x) == 0
 {}
 
-inline_ghost_spec :: #ghost #pure proc(a, b: u64) -> bool {
+@(ghost)
+@(pure)
+inline_ghost_spec :: proc(a, b: u64) -> bool {
 	return a <= b
 }
 
-inline_ghost_lemma :: #ghost proc(x: u64) where
+@(ghost)
+inline_ghost_lemma :: proc(x: u64) where
 	#pre  x < max(u64),
 	#post inline_ghost_spec(x, x + 1)
 {}
@@ -110,7 +113,8 @@ echo "$gf_out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "ghost_forms ba
 cat > "$TMP_DIR/reject_ghost_proc_call.odin" << 'EOF'
 #+verify
 package reject_ghost_proc_call
-helper_lemma :: #ghost proc(x: u64) where #post (x ~ x) == 0 {}
+@(ghost)
+helper_lemma :: proc(x: u64) where #post (x ~ x) == 0 {}
 main :: proc() {
 	helper_lemma(1)
 }
@@ -127,8 +131,8 @@ package dep
 dep_bad :: proc(x: u64) -> u64 where #post false {
 	return x
 }
+@(pure)
 dep_ok :: proc(x: u64) -> (r: u64) where
-	#pure,
 	#pre  x < max(u64),
 	#post r == x + 1
 {
@@ -159,7 +163,7 @@ echo "$tree_out" | grep -q "dep_bad" || fail "-verify-tree missing dep_bad failu
 sed -i 's/#post false/#post true/' "$TMP_DIR/mod_tree/dep/dep.odin"
 tree_ok="$("$ODIN_BIN" verify -verify-tree "$TMP_DIR/mod_tree" -verify-z3="$Z3_LIB" -verify-no-cache -verify-threads=2 -verify-rlimit=2000000 -verify-mem-mb=256 2>&1)" || fail "-verify-tree pass failed: $tree_ok"
 echo "$tree_ok" | grep -q "0 failed, 0 unknown, 0 errors" || fail "-verify-tree pass bad summary: $tree_ok"
-pass "phaseA (#ghost/#pure proc forms, erasure, non-interference, modular default, -verify-transitive, -verify-tree)"
+pass "phaseA (@(ghost)/@(pure) proc forms, erasure, non-interference, modular default, -verify-transitive, -verify-tree)"
 
 # 7. Cache hit & contract-keyed invalidation tests
 CACHE_DIR="$TMP_DIR/vcache"
@@ -247,12 +251,12 @@ assert havoc_hits, d["results"]
 ' "$sn_json" || fail "soundness_neg validation failed: $sn_json"
 pass "soundness_neg (#grows, aliasing, index-aliasing, enum, union, rem-ovf, mut-refinement, #oom)"
 
-# 11. Compile-time #ghost non-interference and #pure body enforcement
+# 11. Compile-time @(ghost) non-interference and @(pure) body enforcement
 cat > "$TMP_DIR/reject_ghost.odin" << 'EOF'
 #+verify
 package reject_ghost
 main :: proc() {
-	#ghost g := 1
+	@(ghost) g := 1
 	x := g + 1
 	_ = x
 }
@@ -266,13 +270,14 @@ cat > "$TMP_DIR/reject_pure.odin" << 'EOF'
 #+verify
 package reject_pure
 impure :: proc(p: ^u64) where #mut p { p^ = 1 }
-fake_pure :: proc(p: ^u64) -> u64 where #pure { impure(p); return p^ }
+@(pure)
+fake_pure :: proc(p: ^u64) -> u64 { impure(p); return p^ }
 EOF
 if p_out="$("$ODIN_BIN" verify "$TMP_DIR/reject_pure.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
-    fail "impure call in #pure unexpectedly succeeded: $p_out"
+    fail "impure call in @(pure) unexpectedly succeeded: $p_out"
 fi
-echo "$p_out" | grep -q "Impure procedure" || fail "impure #pure wrong error: $p_out"
-pass "compile-time #ghost non-interference & #pure enforcement"
+echo "$p_out" | grep -q "Impure procedure" || fail "impure @(pure) wrong error: $p_out"
+pass "compile-time @(ghost) non-interference & @(pure) enforcement"
 
 # 12. Spread append, string append, iterator for-in, and by-ref for-& verification (positive + negative)
 cat > "$TMP_DIR/spread_and_ref_pass.odin" << 'EOF'
@@ -339,8 +344,8 @@ pass "spread append, string append, and for-& verification (positive + negative)
 cat > "$TMP_DIR/strict_ok.odin" << 'EOF'
 #+verify strict
 package strict_ok
+@(pure)
 safe_add :: proc(a, b: u64) -> (r: u64) where
-	#pure,
 	#pre  a <= max(u64) - b,
 	#post r == a + b
 {
@@ -359,14 +364,15 @@ echo "$st_ok_out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "strict_ok f
 cat > "$TMP_DIR/strict_reject_trusted.odin" << 'EOF'
 #+verify strict
 package strict_reject_trusted
-escape :: proc(x: u64) -> u64 where #trusted {
+@(trusted)
+escape :: proc(x: u64) -> u64 {
 	return x
 }
 EOF
 if st1_out="$("$ODIN_BIN" verify "$TMP_DIR/strict_reject_trusted.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
-    fail "strict #trusted unexpectedly succeeded: $st1_out"
+    fail "strict @(trusted) unexpectedly succeeded: $st1_out"
 fi
-echo "$st1_out" | grep -q "#trusted.*forbidden.*strict" || fail "strict #trusted wrong error: $st1_out"
+echo "$st1_out" | grep -q "@(trusted).*forbidden.*strict" || fail "strict @(trusted) wrong error: $st1_out"
 
 cat > "$TMP_DIR/strict_reject_transmute.odin" << 'EOF'
 #+verify strict
@@ -414,7 +420,8 @@ f_anon :: proc(x: i64) -> u64 {
 	return g(x)
 }
 f_trusted_anon :: proc(x: u64) -> u64 {
-	g := proc(v: u64) -> u64 where #trusted { return v }
+	@(trusted)
+	g :: proc(v: u64) -> u64 { return v }
 	return g(x)
 }
 helper_err :: proc(p: rawptr) -> (u64, bool) { return 0, true }
@@ -428,9 +435,9 @@ if st5_out="$("$ODIN_BIN" verify "$TMP_DIR/strict_reject_anon_and_global.odin" -
 fi
 echo "$st5_out" | grep -q "g_bad" || fail "strict global transmute missing: $st5_out"
 echo "$st5_out" | grep -q "transmute(u64)v" || fail "strict anon transmute missing: $st5_out"
-echo "$st5_out" | grep -q "#trusted.*forbidden.*strict" || fail "strict anon #trusted missing: $st5_out"
+echo "$st5_out" | grep -q "@(trusted).*forbidden.*strict" || fail "strict local @(trusted) missing: $st5_out"
 echo "$st5_out" | grep -q "or_return" || fail "strict or_return pointer cast missing: $st5_out"
-pass "#+verify strict enforcement (positive + #trusted/transmute/ptr-cast/anon/global/or_return negatives)"
+pass "#+verify strict enforcement (positive + @(trusted)/transmute/ptr-cast/anon/global/or_return negatives)"
 
 # 14. Phase 2 positive suite (dependent handles, #grows element preservation, ptr alias write-through & switch/for merge, polymorphic procs, multi-element append)
 p2_out="$("$ODIN_BIN" verify "$SCRIPT_DIR/phase2_pass" -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)" || fail "phase2_pass verify failed: $p2_out"
@@ -679,8 +686,8 @@ echo "$out" | grep -q "postcondition" || fail "reg_map_max_sat wrong diagnostic:
 cat > "$TMP_DIR/reg_unreachable.odin" << 'EOF'
 #+verify
 package reg_unreachable
+@(pure)
 ok_unreach :: proc(x: u8) -> (r: u8) where
-	#pure,
 	#pre x == 0 || x == 1,
 	#post r == x
 {
@@ -697,7 +704,8 @@ echo "$out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "reg_unreachable b
 cat > "$TMP_DIR/reg_unreachable_bad.odin" << 'EOF'
 #+verify
 package reg_unreachable_bad
-bad_unreach :: proc(x: u8) -> (r: u8) where #pure {
+@(pure)
+bad_unreach :: proc(x: u8) -> (r: u8) {
 	switch x { case 0: return 0 }
 	unreachable()
 }
@@ -734,7 +742,8 @@ Bf_Flags :: bit_field u8 {
 Color :: enum u8 { Red = 0, Green = 1, Blue = 2 }
 Reg_Mask :: distinct [4]u64
 
-base_is_rec :: #ghost #pure proc(u: Base_Union) -> bool {
+@(ghost, pure)
+base_is_rec :: proc(u: Base_Union) -> bool {
 	switch _ in u {
 	case Rec_Idx: return true
 	case Typ_Idx: return false
@@ -742,8 +751,8 @@ base_is_rec :: #ghost #pure proc(u: Base_Union) -> bool {
 	return false
 }
 
+@(pure)
 unwrap_base :: proc(u: Base_Union) -> (r: u32) where
-	#pure,
 	#post base_is_rec(u) => r == 1,
 	#post !base_is_rec(u) => r == 2
 {
@@ -754,15 +763,15 @@ unwrap_base :: proc(u: Base_Union) -> (r: u32) where
 	unreachable()
 }
 
+@(pure)
 nested_err_make :: proc(c: u32) -> (e: Nested_Err) where
-	#pure,
 	#post e != nil
 {
 	return Fail_Detail{code = c}
 }
 
+@(pure)
 nested_err_code :: proc(e: Nested_Err) -> u32 where
-	#pure,
 	#pre e != nil
 {
 	switch w in e {
@@ -797,23 +806,23 @@ or_return_test :: proc(x: u64) -> (r: u64, ok: bool) where
 	return a + 1, true
 }
 
+@(pure)
 or_else_test :: proc(m: Maybe(u32)) -> (r: u32) where
-	#pure,
 	#post (m == nil) => r == 7
 {
 	return m.? or_else 7
 }
 
+@(pure)
 bit_intrinsics :: proc(x: u32) -> (a, b: u32) where
-	#pure,
 	#post a == x && b == x
 {
 	return intrinsics.reverse_bits(intrinsics.reverse_bits(x)),
 	       intrinsics.byte_swap(intrinsics.byte_swap(x))
 }
 
+@(pure)
 float_bit_roundtrip :: proc(bits: u64) -> (out: u64) where
-	#pure,
 	#post out == bits
 {
 	f := transmute(f64)bits
@@ -829,14 +838,13 @@ zero_make_test :: proc(n: int) -> (r: u64) where
 	return buf[0]
 }
 
-bitfield_read :: proc(f: Bf_Flags) -> u8 where
-	#pure
-{
+@(pure)
+bitfield_read :: proc(f: Bf_Flags) -> u8 {
 	return f.lo
 }
 
+@(pure)
 fixed_array_bitwise :: proc(a, b: Reg_Mask) -> (c: Reg_Mask) where
-	#pure,
 	#post c[0] == (a[0] & b[0])
 {
 	return a & b
@@ -855,8 +863,8 @@ enum_and_reverse_for :: proc(s: []u64) -> (sum: u64) {
 }
 
 Box :: struct { val: u64 }
+@(pure)
 read_box :: proc(b: ^Box) -> (v: u64) where
-	#pure,
 	#post v == b.val
 {
 	return b.val
@@ -905,7 +913,8 @@ bad_defer_order :: proc() -> (r: u64) where #post r == 11 {
 	return x
 }
 
-bad_bswap :: proc(x: u32) -> (r: u32) where #pure, #post r == x {
+@(pure)
+bad_bswap :: proc(x: u32) -> (r: u32) where #post r == x {
 	return intrinsics.byte_swap(x)
 }
 
@@ -913,7 +922,8 @@ Rec_A :: distinct u32
 Rec_B :: distinct u32
 U_AB :: union #no_nil { Rec_A, Rec_B }
 
-bad_distinct_switch :: proc(u: U_AB) -> (r: u32) where #pure, #post r == 1 {
+@(pure)
+bad_distinct_switch :: proc(u: U_AB) -> (r: u32) where #post r == 1 {
 	switch _ in u {
 	case Rec_A: return 1
 	case Rec_B: return 2
@@ -1044,8 +1054,8 @@ defer_nested_block_ok :: proc(x: int) -> (r: int) where
 	return x
 }
 
+@(pure)
 step_cond :: proc(i: int) -> (ok: bool) where
-	#pure,
 	#post ok == (i < 5)
 {
 	return i < 5
@@ -1250,14 +1260,15 @@ cat > "$TMP_DIR/phase4b_pure_icall_neg.odin" << 'EOF'
 #+verify
 package phase4b_pure_icall_neg
 
-bad_pure_icall :: proc(f: proc(int) -> int, x: int) -> int where #pure {
+@(pure)
+bad_pure_icall :: proc(f: proc(int) -> int, x: int) -> int {
 	return f(x)
 }
 EOF
 if "$ODIN_BIN" verify "$TMP_DIR/phase4b_pure_icall_neg.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache >/dev/null 2>&1; then
-	fail "expected indirect call inside #pure to be rejected"
+	fail "expected indirect call inside @(pure) to be rejected"
 fi
-pass "phase4b_pure_icall_neg (indirect call rejected inside #pure)"
+pass "phase4b_pure_icall_neg (indirect call rejected inside @(pure))"
 
 cat > "$TMP_DIR/phase4c_pass.odin" << 'EOF'
 #+verify
@@ -1551,7 +1562,7 @@ if "$ODIN_BIN" verify "$TMP_DIR/legacy_keywords.odin" -file -verify-z3="$Z3_LIB"
 fi
 pass "legacy_surface_rejected ([...] clause blocks on proc/struct/for, spec/proof/model keywords)"
 
-# Soundness regression: nested pruned struct mutation before uninterpreted #pure call must fail
+# Soundness regression: nested pruned struct mutation before uninterpreted @(pure) call must fail
 cat > "$TMP_DIR/opaque_nested_neg.odin" << 'EOF'
 #+verify
 package opaque_nested_neg
@@ -1567,7 +1578,8 @@ Outer :: struct {
 	tag:   u64,
 }
 
-f :: proc(o: Outer) -> u64 where #pure, #trusted {
+@(pure, trusted)
+f :: proc(o: Outer) -> u64 {
 	return o.inner.a + o.inner.b + o.tag
 }
 
@@ -1593,7 +1605,7 @@ procs = {r["proc"] for r in d["results"] if r["status"] == "refuted"}
 assert any(p.endswith("bad_nested_pruned") for p in procs), procs
 assert any(p.endswith("bad_slice_elem_pruned") for p in procs), procs
 ' "$on_json" || fail "opaque_nested_neg validation failed: $on_json"
-pass "opaque_nested_neg (nested/slice pruned-field mutation rejected for uninterpreted #pure)"
+pass "opaque_nested_neg (nested/slice pruned-field mutation rejected for uninterpreted @(pure))"
 
 # Phase B: First-class dependent types (positive verify + erasure build & run)
 out="$("$ODIN_BIN" verify "$SCRIPT_DIR/phaseB_pass" -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"
@@ -1642,12 +1654,12 @@ for ep in expected_procs:
 ' "$pb_neg_json" || fail "phaseB_neg validation failed: $pb_neg_json"
 pass "phaseB_neg (23/23 dependent-type soundness negatives refuted)"
 
-# Phase C: Auto-proving engine power (PLE, #opaque/#reveal, #trigger, framing, QF_BV bit-blast, readable models)
+# Phase C: Auto-proving engine power (PLE, @(opaque)/#reveal, #trigger, framing, QF_BV bit-blast, readable models)
 out="$("$ODIN_BIN" verify "$SCRIPT_DIR/phaseC_pass" -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"
 echo "$out" | grep -q "0 failed, 0 unknown, 0 errors" || fail "phaseC_pass failed: $out"
 "$ODIN_BIN" build "$SCRIPT_DIR/phaseC_pass" -verify -verify-z3="$Z3_LIB" -verify-no-cache -out:"$TMP_DIR/phaseC_pass_bin" >/dev/null
 "$TMP_DIR/phaseC_pass_bin" | grep -q "phaseC_pass OK" || fail "phaseC_pass runtime failed"
-pass "phaseC_pass (PLE eval_node induction, #fuel, #opaque/#reveal, #trigger, field/slice framing, QF_BV known_bits/MBA + erasure)"
+pass "phaseC_pass (PLE eval_node induction, @(fuel=N), @(opaque)/#reveal, #trigger, field/slice framing, QF_BV known_bits/MBA + erasure)"
 
 # Phase C: Negative soundness tests & readable Odin counterexample validation
 pc_neg_json="$("$ODIN_BIN" verify "$SCRIPT_DIR/phaseC_neg" -verify-z3="$Z3_LIB" -verify-no-cache -verify-format=json 2>&1 || true)"
@@ -1684,5 +1696,83 @@ mf_names = {b["name"] for b in mf_hit["model"]}
 assert "r" in mf_names and not any("$is_nil" in n for n in mf_names), mf_hit["model"]
 ' "$pc_neg_json" || fail "phaseC_neg validation failed: $pc_neg_json"
 pass "phaseC_neg (12/12 Phase C soundness negatives refuted + readable Odin counterexamples)"
+
+# Attribute validation & legacy #modifier rejection tests
+cat > "$TMP_DIR/attr_bad_fuel_neg.odin" << 'EOF'
+#+verify
+package attr_bad_fuel_neg
+@(pure, fuel=-1)
+f :: proc(x: u64) -> u64 { return x }
+EOF
+if out="$("$ODIN_BIN" verify "$TMP_DIR/attr_bad_fuel_neg.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "negative fuel unexpectedly succeeded: $out"
+fi
+echo "$out" | grep -q "between 0 and 32" || fail "negative fuel wrong error: $out"
+
+cat > "$TMP_DIR/attr_bad_fuel_str.odin" << 'EOF'
+#+verify
+package attr_bad_fuel_str
+@(pure, fuel="abc")
+f :: proc(x: u64) -> u64 { return x }
+EOF
+if out="$("$ODIN_BIN" verify "$TMP_DIR/attr_bad_fuel_str.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "string fuel unexpectedly succeeded: $out"
+fi
+echo "$out" | grep -q "constant non-negative integer" || fail "string fuel wrong error: $out"
+
+cat > "$TMP_DIR/attr_bad_fuel_missing.odin" << 'EOF'
+#+verify
+package attr_bad_fuel_missing
+@(pure, fuel)
+f :: proc(x: u64) -> u64 { return x }
+EOF
+if out="$("$ODIN_BIN" verify "$TMP_DIR/attr_bad_fuel_missing.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "missing fuel value unexpectedly succeeded: $out"
+fi
+echo "$out" | grep -q "requires a constant non-negative integer" || fail "missing fuel wrong error: $out"
+
+cat > "$TMP_DIR/attr_bad_pure_val.odin" << 'EOF'
+#+verify
+package attr_bad_pure_val
+@(pure=1)
+f :: proc(x: u64) -> u64 { return x }
+EOF
+if out="$("$ODIN_BIN" verify "$TMP_DIR/attr_bad_pure_val.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "@(pure=1) unexpectedly succeeded: $out"
+fi
+echo "$out" | grep -q "Expected no value for 'pure'" || fail "@(pure=1) wrong error: $out"
+
+cat > "$TMP_DIR/attr_conflict_wrap.odin" << 'EOF'
+#+verify
+package attr_conflict_wrap
+@(wrapping, no_overflow)
+f :: proc(x: u64) -> u64 { return x }
+EOF
+if out="$("$ODIN_BIN" verify "$TMP_DIR/attr_conflict_wrap.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "@(wrapping, no_overflow) unexpectedly succeeded: $out"
+fi
+echo "$out" | grep -q "cannot be used together" || fail "@(wrapping, no_overflow) wrong error: $out"
+
+cat > "$TMP_DIR/attr_legacy_where_pure.odin" << 'EOF'
+#+verify
+package attr_legacy_where_pure
+f :: proc(x: u64) -> u64 where #pure { return x }
+EOF
+if out="$("$ODIN_BIN" verify "$TMP_DIR/attr_legacy_where_pure.odin" -file -verify-z3="$Z3_LIB" -verify-no-cache 2>&1)"; then
+    fail "legacy where #pure unexpectedly succeeded: $out"
+fi
+echo "$out" | grep -q "replaced by declaration attribute" || fail "legacy where #pure wrong error: $out"
+
+cat > "$TMP_DIR/attr_non_verify_pure.odin" << 'EOF'
+package attr_non_verify_pure
+@(pure)
+f :: proc(x: u64) -> u64 { return x }
+EOF
+if out="$("$ODIN_BIN" check "$TMP_DIR/attr_non_verify_pure.odin" -file -no-entry-point 2>&1)"; then
+    fail "@(pure) in non-#+verify file unexpectedly succeeded: $out"
+fi
+echo "$out" | grep -q "Unknown attribute element name 'pure'" || fail "non-#+verify @(pure) wrong error: $out"
+
+pass "attribute validation & legacy #modifier rejection"
 
 echo "ALL VERIFY TESTS PASSED!"

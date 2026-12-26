@@ -348,12 +348,15 @@ gb_internal bool verify_is_clause_tag_name(String name) {
 	       name == "decreases" ||
 	       name == "mut" ||
 	       name == "grows" ||
-	       name == "no_overflow" ||
+	       name == "oom";
+}
+
+gb_internal bool verify_is_removed_modifier_tag_name(String name) {
+	return name == "no_overflow" ||
 	       name == "wrapping" ||
 	       name == "trusted" ||
 	       name == "pure" ||
 	       name == "ghost" ||
-	       name == "oom" ||
 	       name == "opaque" ||
 	       name == "fuel";
 }
@@ -570,39 +573,9 @@ gb_internal void verify_parse_single_hash_clause(AstFile *f, VerifyClauseList *c
 	} else if (s == "grows") {
 		item.kind = VerifyClause_Grows;
 		item.expr = parse_expr(f, false);
-	} else if (s == "no_overflow") {
-		item.kind = VerifyClause_NoOverflow;
-		cl->is_no_overflow = true;
-	} else if (s == "wrapping") {
-		item.kind = VerifyClause_Wrapping;
-		cl->is_wrapping = true;
-	} else if (s == "trusted") {
-		item.kind = VerifyClause_Trusted;
-		cl->is_trusted = true;
-	} else if (s == "pure") {
-		item.kind = VerifyClause_Pure;
-		cl->is_pure = true;
-	} else if (s == "ghost") {
-		item.kind = VerifyClause_Ghost;
-		cl->is_ghost = true;
 	} else if (s == "oom") {
 		item.kind = VerifyClause_Oom;
 		cl->is_oom = true;
-	} else if (s == "opaque") {
-		item.kind = VerifyClause_Opaque;
-		cl->is_opaque = true;
-	} else if (s == "fuel") {
-		item.kind = VerifyClause_Fuel;
-		cl->has_fuel = true;
-		if (allow_token(f, Token_OpenParen)) {
-			isize prev_el = f->expr_level;
-			f->expr_level = gb_max(prev_el, 0) + 1;
-			item.expr = parse_expr(f, false);
-			f->expr_level = prev_el;
-			expect_token(f, Token_CloseParen);
-		} else {
-			item.expr = parse_expr(f, false);
-		}
 	} else {
 		syntax_error(name, "Unknown verification clause '#%.*s'", LIT(s));
 		return;
@@ -652,6 +625,15 @@ gb_internal void verify_try_parse_where_clauses(
 				Token next = peek_token_n(f, 0);
 				if (next.kind == Token_Ident && verify_is_clause_tag_name(next.string)) {
 					is_verify_clause = true;
+				} else if (next.kind == Token_Ident && verify_is_removed_modifier_tag_name(next.string)) {
+					advance_token(f);
+					Token bad = expect_token(f, Token_Ident);
+					if (bad.string == "fuel") {
+						syntax_error(bad, "Verification modifier '#fuel' has been replaced by declaration attribute '@(fuel=N)'");
+					} else {
+						syntax_error(bad, "Verification modifier '#%.*s' has been replaced by declaration attribute '@(%.*s)'", LIT(bad.string), LIT(bad.string));
+					}
+					break;
 				}
 			}
 
@@ -904,8 +886,8 @@ gb_internal bool verify_expr_compares_binder_with_nil(Ast *node, String binder_n
 	return false;
 }
 
-gb_internal void verify_hoist_pointer_refinement(Ast *ptr, Ast *elem) {
-	if (ptr == nullptr || elem == nullptr) return;
+gb_internal void verify_hoist_pointer_refinement(AstFile *f, Ast *ptr, Ast *elem) {
+	if (!verify_file_enabled(f) || ptr == nullptr || elem == nullptr) return;
 	VerifyClauseList *ecl = verify_get_ast_clauses(elem);
 	if (ecl == nullptr) return;
 	bool targets_ptr = false;
@@ -929,6 +911,55 @@ gb_internal void verify_register_slice_parent(Ast *arr, Ast *elem) {
 	verify_state_ensure_init_locked();
 	map_set(&global_verify_state.ast_slice_parent, elem, arr);
 	mutex_unlock(&global_verify_state.mutex);
+}
+
+gb_internal void verify_hoist_array_refinement(AstFile *f, Ast *arr, Ast *elem) {
+	if (!verify_file_enabled(f) || arr == nullptr || elem == nullptr) return;
+	VerifyClauseList *ecl = verify_get_ast_clauses(elem);
+	if (ecl != nullptr && verify_clause_list_targets_slice(ecl, elem)) {
+		verify_set_ast_clauses(elem, nullptr);
+		verify_set_ast_clauses(arr, ecl);
+	} else if (ecl != nullptr) {
+		verify_register_slice_parent(arr, elem);
+	}
+}
+
+gb_internal void verify_parse_trailing_proc_where(AstFile *f, Token *odin_where_tok, Array<Ast *> *odin_where_clauses, VerifyClauseList **verify_out) {
+	if (!verify_file_enabled(f)) return;
+	verify_skip_newline_for_where(f);
+	if (f->curr_token.kind == Token_where) {
+		verify_try_parse_where_clauses(f, odin_where_tok, odin_where_clauses, verify_out, true);
+	}
+}
+
+gb_internal void verify_parse_trailing_where(AstFile *f, Ast *node) {
+	if (!verify_file_enabled(f) || node == nullptr) return;
+	verify_skip_newline_for_where(f);
+	if (f->curr_token.kind == Token_where) {
+		VerifyClauseList *vcl = nullptr;
+		verify_try_parse_where_clauses(f, nullptr, nullptr, &vcl, false);
+		if (vcl != nullptr) {
+			verify_set_ast_clauses(node, vcl);
+		}
+	}
+}
+
+gb_internal VerifyClauseList *verify_parse_for_where(AstFile *f) {
+	if (!verify_file_enabled(f)) return nullptr;
+	verify_skip_newline_for_where(f);
+	if (f->curr_token.kind != Token_where) return nullptr;
+	VerifyClauseList *vcl = nullptr;
+	verify_try_parse_where_clauses(f, nullptr, nullptr, &vcl, false);
+	skip_possible_newline_for_literal(f, true);
+	return vcl;
+}
+
+gb_internal bool verify_try_attach_refinement(AstFile *f, Ast *operand) {
+	if (!verify_is_type_refinement_start(f)) return false;
+	VerifyClauseList *vcl = verify_try_parse_type_refinement(f);
+	if (vcl == nullptr) return false;
+	verify_set_ast_clauses(operand, vcl);
+	return true;
 }
 
 gb_internal Ast *verify_get_slice_parent(Ast *elem) {
@@ -1031,78 +1062,16 @@ gb_internal void verify_rewrite_parametric_type_decl(AstFile *f, Ast **lhs_name,
 	}
 }
 
-gb_internal void verify_attach_proc_modifiers(Ast *node, bool set_ghost, bool set_pure, bool set_wrapping = false, bool set_trusted = false, bool set_opaque = false) {
-	if (node == nullptr) {
-		return;
-	}
-	if (set_ghost) {
-		verify_set_ast_ghost(node);
-	}
-	auto apply_to_proc_lit = [&](Ast *pl) {
-		if (pl == nullptr) return;
-		if (set_ghost) {
-			verify_set_ast_ghost(pl);
-		}
-		if (set_pure || set_wrapping || set_trusted || set_opaque) {
-			VerifyClauseList *cl = verify_get_ast_clauses(pl);
-			if (cl == nullptr) {
-				cl = permanent_alloc_item<VerifyClauseList>();
-				array_init(&cl->items, permanent_allocator());
-				verify_set_ast_clauses(pl, cl);
-			}
-			if (set_pure) cl->is_pure = true;
-			if (set_wrapping) cl->is_wrapping = true;
-			if (set_trusted) cl->is_trusted = true;
-			if (set_opaque) cl->is_opaque = true;
-		}
-	};
-	if (node->kind == Ast_ProcLit) {
-		apply_to_proc_lit(node);
-	} else if (node->kind == Ast_ValueDecl) {
-		for (Ast *val : node->ValueDecl.values) {
-			Ast *u = unparen_expr(val);
-			if (u != nullptr && u->kind == Ast_ProcLit) {
-				apply_to_proc_lit(u);
-			}
-		}
-	}
-}
-
-gb_internal bool verify_is_proc_modifier_tag(String s) {
-	return s == "ghost" || s == "pure" || s == "wrapping" || s == "trusted" || s == "opaque";
-}
-
-gb_internal bool verify_is_proc_modifier_prefix(AstFile *f) {
-	if (f->curr_token.kind == Token_proc) {
-		return true;
-	}
-	if (f->curr_token.kind == Token_Hash) {
-		Token t1 = peek_token_n(f, 0);
-		if (t1.kind == Token_Ident && verify_is_proc_modifier_tag(t1.string)) {
-			return true;
-		}
-	}
-	return false;
-}
-
 gb_internal Ast *verify_try_parse_stmt_directive(AstFile *f, Token hash_token, Token name) {
 	if (!verify_file_enabled(f)) {
 		return nullptr;
 	}
 	String tag = name.string;
-	if (tag == "assume" || tag == "reveal") {
+	if ((tag == "assert" && verify_is_assert_expr_form(f)) || tag == "assume" || tag == "reveal") {
 		Ast *expr = verify_try_parse_hash_directive(f, hash_token, name);
 		Ast *stmt = ast_expr_stmt(f, expr);
 		expect_semicolon(f);
 		return stmt;
-	}
-	if (verify_is_proc_modifier_tag(tag)) {
-		while (verify_token_is_newline_tok(f->curr_token)) {
-			advance_token(f);
-		}
-		Ast *gs = parse_stmt(f);
-		verify_attach_proc_modifiers(gs, tag == "ghost", tag == "pure", tag == "wrapping", tag == "trusted", tag == "opaque");
-		return gs;
 	}
 	return nullptr;
 }
@@ -1288,21 +1257,6 @@ gb_internal Ast *verify_try_parse_hash_directive(AstFile *f, Token token, Token 
 		vn->max_len_expr = max_len_expr;
 		return verify_make_expr_ast(f, vn);
 	}
-	if (verify_is_proc_modifier_tag(s)) {
-		if (verify_is_proc_modifier_prefix(f)) {
-			Ast *inner = parse_operand(f, false);
-			verify_attach_proc_modifiers(inner, s == "ghost", s == "pure", s == "wrapping", s == "trusted", s == "opaque");
-			return inner;
-		}
-		if (s == "ghost") {
-			Ast *arg = parse_expr(f, false);
-			VerifyExprNode *vn = verify_alloc_expr_node(VerifyExpr_Ghost, token);
-			vn->arg0 = arg;
-			Ast *node = verify_make_expr_ast(f, vn);
-			verify_set_ast_ghost(node);
-			return node;
-		}
-	}
 	return nullptr;
 }
 
@@ -1419,4 +1373,12 @@ gb_internal VerifyDepType *verify_try_parse_dep_type(AstFile *f) {
 		dt->clauses = verify_parse_refinement_bracket(f);
 	}
 	return dt;
+}
+
+gb_internal bool verify_try_attach_dep_type(AstFile *f, Ast *operand) {
+	if (!verify_is_dep_type_decl_start(f)) return false;
+	VerifyDepType *dt = verify_try_parse_dep_type(f);
+	if (dt == nullptr) return false;
+	verify_set_ast_dep_type(operand, dt);
+	return true;
 }

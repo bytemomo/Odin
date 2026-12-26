@@ -508,8 +508,10 @@ gb_internal int verify_run_checker(Checker *c) {
 		if (all_proved && pool->use_cache) {
 			cache_store(*pool->cache_dir, ft.cache_key, total_vcs);
 		}
-		ft.cache_key.clear();
-		ft.cache_key.shrink_to_fit();
+		if (all_proved) {
+			ft.cache_key.clear();
+			ft.cache_key.shrink_to_fit();
+		}
 #if defined(__linux__)
 		size_t done = pool->completed.fetch_add(1, std::memory_order_relaxed) + 1;
 		if (total_vcs >= 8U || (done & 3U) == 0U) {
@@ -596,9 +598,36 @@ gb_internal int verify_run_checker(Checker *c) {
 				}
 			}
 #endif
+#if defined(__linux__)
+			malloc_trim(0);
+#endif
+			for (size_t k = 0; k < uncached.size(); k++) {
+				FuncTask &ft = tasks[uncached[k]];
+				bool mem_contended = false;
+				for (size_t j = 0; j < ft.results.size(); j++) {
+					const CheckResult &r = ft.results[j];
+					if (r.status == CHECK_UNKNOWN || r.status == CHECK_ERROR) {
+						if (r.message.find("out of memory") != std::string::npos ||
+						    r.message.find("canceled") != std::string::npos) {
+							mem_contended = true;
+							break;
+						}
+					}
+				}
+				if (mem_contended) {
+					ft.proved_vcs = 0;
+					ft.proved_ms = 0;
+					ft.results.clear();
+					run_one_task(&pool, uncached[k]);
+				}
+				ft.cache_key.clear();
+				ft.cache_key.shrink_to_fit();
+			}
 		} else {
 			for (size_t k = 0; k < uncached.size(); k++) {
 				run_one_task(&pool, uncached[k]);
+				tasks[uncached[k]].cache_key.clear();
+				tasks[uncached[k]].cache_key.shrink_to_fit();
 			}
 		}
 #if defined(__linux__)

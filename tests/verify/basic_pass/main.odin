@@ -25,8 +25,8 @@ checked_add_u64 :: proc(a: u64, b: u64) -> (sum: u64, ok: bool) where
 	return a + b, true
 }
 
+@(wrapping)
 wrapping_add_u64 :: proc(a: u64, b: u64) -> (r: u64) where
-	#wrapping,
 	#post r == a + b
 {
 	return a + b
@@ -39,15 +39,18 @@ pair_span :: proc(p: Pair) -> (span: u64) where
 	return p.hi - p.lo
 }
 
-is_even :: #ghost #pure proc(x: u64) -> bool {
+@(ghost, pure)
+is_even :: proc(x: u64) -> bool {
 	return (x & 1) == 0
 }
 
-xor_self_zero :: #ghost proc(x: u64) where
+@(ghost)
+xor_self_zero :: proc(x: u64) where
 	#post (x ~ x) == 0
 {}
 
-double_is_even :: #ghost proc(x: u64) where
+@(ghost)
+double_is_even :: proc(x: u64) where
 	#pre  x <= max(u64) / 2,
 	#post is_even(x + x)
 {}

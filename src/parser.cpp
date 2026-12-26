@@ -3330,12 +3330,7 @@ gb_internal Ast *parse_operand(AstFile *f, bool lhs) {
 		GB_ASSERT(type->kind == Ast_ProcType);
 		type->ProcType.tags = tags;
 
-		if (verify_file_enabled(f)) {
-			verify_skip_newline_for_where(f);
-			if (f->curr_token.kind == Token_where) {
-				verify_try_parse_where_clauses(f, &where_token, &where_clauses, &verify_clauses, true);
-			}
-		}
+		verify_parse_trailing_proc_where(f, &where_token, &where_clauses, &verify_clauses);
 
 		if (f->allow_type && f->expr_level < 0) {
 			if (tags != 0) {
@@ -3428,9 +3423,7 @@ gb_internal Ast *parse_operand(AstFile *f, bool lhs) {
 		Token token = expect_token(f, Token_Pointer);
 		Ast *elem = parse_type(f);
 		Ast *ptr = ast_pointer_type(f, token, elem);
-		if (verify_file_enabled(f)) {
-			verify_hoist_pointer_refinement(ptr, elem);
-		}
+		verify_hoist_pointer_refinement(f, ptr, elem);
 		return ptr;
 	} break;
 
@@ -3463,15 +3456,7 @@ gb_internal Ast *parse_operand(AstFile *f, bool lhs) {
 			Ast *dyn = (capacity == nullptr)
 				? ast_dynamic_array_type(f, token, elem)
 				: ast_fixed_capacity_dynamic_array_type(f, token, capacity, elem);
-			if (verify_file_enabled(f)) {
-				VerifyClauseList *ecl = verify_get_ast_clauses(elem);
-				if (ecl != nullptr && verify_clause_list_targets_slice(ecl, elem)) {
-					verify_set_ast_clauses(elem, nullptr);
-					verify_set_ast_clauses(dyn, ecl);
-				} else if (ecl != nullptr) {
-					verify_register_slice_parent(dyn, elem);
-				}
-			}
+			verify_hoist_array_refinement(f, dyn, elem);
 			return dyn;
 		} else if (f->curr_token.kind != Token_CloseBracket) {
 			f->expr_level++;
@@ -3482,15 +3467,7 @@ gb_internal Ast *parse_operand(AstFile *f, bool lhs) {
 		expect_token(f, Token_CloseBracket);
 		Ast *elem = parse_type(f);
 		Ast *arr = ast_array_type(f, token, count_expr, elem);
-		if (verify_file_enabled(f)) {
-			VerifyClauseList *ecl = verify_get_ast_clauses(elem);
-			if (ecl != nullptr && verify_clause_list_targets_slice(ecl, elem)) {
-				verify_set_ast_clauses(elem, nullptr);
-				verify_set_ast_clauses(arr, ecl);
-			} else if (ecl != nullptr) {
-				verify_register_slice_parent(arr, elem);
-			}
-		}
+		verify_hoist_array_refinement(f, arr, elem);
 		return arr;
 	} break;
 
@@ -3727,16 +3704,7 @@ gb_internal Ast *parse_operand(AstFile *f, bool lhs) {
 		                               polymorphic_params, is_packed, is_raw_union, is_all_or_none, is_simple,
 		                               align, min_field_align, max_field_align,
 		                               where_token, where_clauses);
-		if (verify_file_enabled(f)) {
-			verify_skip_newline_for_where(f);
-			if (f->curr_token.kind == Token_where) {
-				VerifyClauseList *vcl = nullptr;
-				verify_try_parse_where_clauses(f, nullptr, nullptr, &vcl, false);
-				if (vcl != nullptr) {
-					verify_set_ast_clauses(st_node, vcl);
-				}
-			}
-		}
+		verify_parse_trailing_where(f, st_node);
 		return st_node;
 	} break;
 
@@ -4044,13 +4012,7 @@ gb_internal Ast *parse_atom_expr(AstFile *f, Ast *operand, bool lhs) {
 
 		switch (f->curr_token.kind) {
 		case Token_OpenParen:
-			if (verify_is_dep_type_decl_start(f)) {
-				VerifyDepType *dt = verify_try_parse_dep_type(f);
-				if (dt != nullptr) {
-					verify_set_ast_dep_type(operand, dt);
-					break;
-				}
-			}
+			if (verify_try_attach_dep_type(f, operand)) break;
 			parse_check_or_return(operand, "call expression");
 			operand = parse_call_expr(f, operand);
 			break;
@@ -4097,13 +4059,7 @@ gb_internal Ast *parse_atom_expr(AstFile *f, Ast *operand, bool lhs) {
 		}
 
 		case Token_OpenBracket: {
-			if (verify_is_type_refinement_start(f)) {
-				VerifyClauseList *vcl = verify_try_parse_type_refinement(f);
-				if (vcl != nullptr) {
-					verify_set_ast_clauses(operand, vcl);
-					break;
-				}
-			}
+			if (verify_try_attach_refinement(f, operand)) break;
 			bool prev_allow_range = f->allow_range;
 			f->allow_range = false;
 			defer (f->allow_range = prev_allow_range);
@@ -5850,14 +5806,7 @@ gb_internal Ast *parse_for_stmt(AstFile *f) {
 
 range_skip:;
 
-	VerifyClauseList *verify_clauses = nullptr;
-	if (verify_file_enabled(f)) {
-		verify_skip_newline_for_where(f);
-		if (f->curr_token.kind == Token_where) {
-			verify_try_parse_where_clauses(f, nullptr, nullptr, &verify_clauses, false);
-			skip_possible_newline_for_literal(f, true);
-		}
-	}
+	VerifyClauseList *verify_clauses = verify_parse_for_where(f);
 
 	if (allow_token(f, Token_do)) {
 		body = parse_do_body(f, token, "the for statement");
@@ -6403,19 +6352,13 @@ gb_internal Ast *parse_stmt(AstFile *f) {
 				break;
 			}
 			return s;
+		} else if (Ast *vs = verify_try_parse_stmt_directive(f, hash_token, name)) {
+			return vs;
 		} else if (tag == "assert" || tag == "panic") {
-			if (tag == "assert" && verify_is_assert_expr_form(f)) {
-				Ast *expr = verify_try_parse_hash_directive(f, hash_token, name);
-				Ast *stmt = ast_expr_stmt(f, expr);
-				expect_semicolon(f);
-				return stmt;
-			}
 			Ast *t = ast_basic_directive(f, hash_token, name);
 			Ast *stmt = ast_expr_stmt(f, parse_call_expr(f, t));
 			expect_semicolon(f);
 			return stmt;
-		} else if (Ast *vs = verify_try_parse_stmt_directive(f, hash_token, name)) {
-			return vs;
 		} else if (name.string == "force_inline" ||
 		           name.string == "force_no_inline" ||
 		           name.string == "must_tail") {

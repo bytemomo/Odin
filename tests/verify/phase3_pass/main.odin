@@ -86,7 +86,8 @@ sort_ranges_preserves_elem_prop :: proc(ranges: []Range) where
 	slice.sort_by(ranges, proc(a, b: Range) -> bool { return a.begin < b.begin })
 }
 
-main :: proc() where #trusted {
+@(trusted)
+main :: proc() {
 	ok := map_insert_lookup_delete(10, 20, 111, 222)
 	arr := [3]u64{30, 10, 20}
 	sort_ints_post(arr[:])

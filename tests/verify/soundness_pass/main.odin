@@ -171,7 +171,8 @@ local_ptr_alias_disjoint_ok :: proc(arr: []u64, i: int) where
 	write_pair(p, q)
 }
 
-ghost_partial_slice_sort :: #ghost proc() {
+@(ghost)
+ghost_partial_slice_sort :: proc() {
 	arr: [dynamic]u64
 	_, err := append(&arr, u64(10), u64(3), u64(1))
 	if err == nil {
@@ -196,7 +197,8 @@ double_bounded :: proc(x: u64) -> (r: u64) where
 	return x + x
 }
 
-ghost_mut_rename_and_pre :: #ghost proc(start: u64) where
+@(ghost)
+ghost_mut_rename_and_pre :: proc(start: u64) where
 	#pre start < 3
 {
 	counter := start
@@ -209,7 +211,8 @@ ghost_mut_rename_and_pre :: #ghost proc(start: u64) where
 	}
 }
 
-ghost_proc_contract :: #ghost proc(x: u64) where
+@(ghost)
+ghost_proc_contract :: proc(x: u64) where
 	#pre x <= 10
 {
 	y := double_bounded(x)

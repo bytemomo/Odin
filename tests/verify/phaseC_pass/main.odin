@@ -8,7 +8,8 @@ Known_Bits :: struct {
 	known_ones:  u64,
 } where #inv (it.known_zeros & it.known_ones) == 0
 
-known_bits_and :: #pure proc(a, b: Known_Bits) -> (r: Known_Bits) where
+@(pure)
+known_bits_and :: proc(a, b: Known_Bits) -> (r: Known_Bits) where
 	#post #forall x: u64: #forall y: u64:
 		(((x & a.known_ones) == a.known_ones) &&
 		 ((~x & a.known_zeros) == a.known_zeros) &&
@@ -23,7 +24,8 @@ known_bits_and :: #pure proc(a, b: Known_Bits) -> (r: Known_Bits) where
 	}
 }
 
-known_bits_or :: #pure proc(a, b: Known_Bits) -> (r: Known_Bits) where
+@(pure)
+known_bits_or :: proc(a, b: Known_Bits) -> (r: Known_Bits) where
 	#post #forall x: u64: #forall y: u64:
 		(((x & a.known_ones) == a.known_ones) &&
 		 ((~x & a.known_zeros) == a.known_zeros) &&
@@ -38,7 +40,8 @@ known_bits_or :: #pure proc(a, b: Known_Bits) -> (r: Known_Bits) where
 	}
 }
 
-known_bits_xor :: #pure proc(a, b: Known_Bits) -> (r: Known_Bits) where
+@(pure)
+known_bits_xor :: proc(a, b: Known_Bits) -> (r: Known_Bits) where
 	#post #forall x: u64: #forall y: u64:
 		(((x & a.known_ones) == a.known_ones) &&
 		 ((~x & a.known_zeros) == a.known_zeros) &&
@@ -53,8 +56,8 @@ known_bits_xor :: #pure proc(a, b: Known_Bits) -> (r: Known_Bits) where
 	}
 }
 
-mba_add_identity :: #ghost proc() where
-	#wrapping,
+@(ghost, wrapping)
+mba_add_identity :: proc() where
 	#post #forall x: u64: #forall y: u64: (x ~ y) + 2 * (x & y) == x + y
 {
 }
@@ -73,8 +76,8 @@ Node :: struct {
 	rhs:  int,
 }
 
-eval_node :: #ghost #pure proc(arena: []Node, id: int, env: []u64) -> u64 where
-	#wrapping,
+@(ghost, pure, wrapping)
+eval_node :: proc(arena: []Node, id: int, env: []u64) -> u64 where
 	#pre id >= 0 && id < len(arena),
 	#pre #forall k in 0 ..< len(arena):
 		(arena[k].kind == .Var => (arena[k].lhs >= 0 && arena[k].lhs < len(env))) &&
@@ -95,8 +98,8 @@ eval_node :: #ghost #pure proc(arena: []Node, id: int, env: []u64) -> u64 where
 	return eval_node(arena, n.lhs, env) + eval_node(arena, n.rhs, env)
 }
 
+@(wrapping)
 simplify_xor_self :: proc(arena: []Node, id: int, env: []u64) -> (res: u64) where
-	#wrapping,
 	#pre id >= 0 && id < len(arena),
 	#pre #forall k in 0 ..< len(arena):
 		(arena[k].kind == .Var => (arena[k].lhs >= 0 && arena[k].lhs < len(env))) &&
@@ -108,8 +111,8 @@ simplify_xor_self :: proc(arena: []Node, id: int, env: []u64) -> (res: u64) wher
 	return 0
 }
 
+@(wrapping)
 simplify_add_zero_right :: proc(arena: []Node, id: int, env: []u64) -> (res: int) where
-	#wrapping,
 	#pre id >= 0 && id < len(arena),
 	#pre #forall k in 0 ..< len(arena):
 		(arena[k].kind == .Var => (arena[k].lhs >= 0 && arena[k].lhs < len(env))) &&
@@ -122,7 +125,8 @@ simplify_add_zero_right :: proc(arena: []Node, id: int, env: []u64) -> (res: int
 	return arena[id].lhs
 }
 
-sum_to :: #pure proc(n: u64) -> u64 where
+@(pure)
+sum_to :: proc(n: u64) -> u64 where
 	#pre n <= 10,
 	#decreases n
 {
@@ -132,10 +136,10 @@ sum_to :: #pure proc(n: u64) -> u64 where
 	return n + sum_to(n - 1)
 }
 
-sum_to_deep :: #pure proc(n: u64) -> u64 where
+@(pure, fuel=5)
+sum_to_deep :: proc(n: u64) -> u64 where
 	#pre n <= 10,
-	#decreases n,
-	#fuel(5)
+	#decreases n
 {
 	if n == 0 {
 		return 0
@@ -149,7 +153,8 @@ test_ple_fuel :: proc() {
 	assert(sum_to_deep(4) == 10)
 }
 
-secret_mix :: #opaque #pure proc(x: u64) -> u64 where
+@(opaque, pure)
+secret_mix :: proc(x: u64) -> u64 where
 	#pre x <= 100
 {
 	return x * 3 + 1
@@ -251,7 +256,7 @@ main :: proc() {
 	env := [1]u64{42}
 	simplified := simplify_add_zero_right(arena[:], 2, env[:])
 	if simplified < 0 || simplified >= len(arena) do panic("simplify")
-	#ghost assert(eval_node(arena[:], simplified, env[:]) == 42)
+	#assert eval_node(arena[:], simplified, env[:]) == 42
 
 	test_ple_fuel()
 	test_opaque_congruence(3, 3)

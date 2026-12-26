@@ -2330,6 +2330,7 @@ gb_internal void check_value_decl_stmt(CheckerContext *ctx, Ast *node, u32 mod_f
 	// TODO NOTE(bill): This technically checks things multple times
 	AttributeContext ac = make_attribute_context(ctx->foreign_context.link_prefix, ctx->foreign_context.link_suffix);
 	check_decl_attributes(ctx, vd->attributes, var_decl_attribute, &ac);
+	verify_check_local_var_meta(ctx, node, entities, entity_count);
 
 	for (isize i = 0; i < entity_count; i++) {
 		Entity *e = entities[i];
@@ -3161,16 +3162,6 @@ gb_internal void check_stmt_internal(CheckerContext *ctx, Ast *node, u32 flags) 
 
 	case_ast_node(vd, ValueDecl, node);
 		check_value_decl_stmt(ctx, node, mod_flags);
-		if (verify_is_ghost_ast(node)) {
-			for (Ast *name : vd->names) {
-				if (name != nullptr && !is_blank_ident(name)) {
-					Entity *ve = entity_of_node(name);
-					if (ve != nullptr) {
-						verify_set_entity_ghost(ve);
-					}
-				}
-			}
-		}
 	case_end;
 	}
 }

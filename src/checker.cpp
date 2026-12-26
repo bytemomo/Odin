@@ -4837,7 +4837,7 @@ gb_internal DECL_ATTRIBUTE_PROC(proc_decl_attribute) {
 		}
 		return true;
 	}
-	return false;
+	return verify_check_proc_attribute(c, elem, name, value);
 }
 
 gb_internal DECL_ATTRIBUTE_PROC(var_decl_attribute) {
@@ -4910,6 +4910,10 @@ gb_internal DECL_ATTRIBUTE_PROC(var_decl_attribute) {
 		} else {
 			ac->align = align;
 		}
+		return true;
+	}
+
+	if (verify_check_var_attribute(c, elem, name, value)) {
 		return true;
 	}
 
@@ -5125,7 +5129,7 @@ gb_internal DECL_ATTRIBUTE_PROC(type_decl_attribute) {
 		}
 		return true;
 	}
-	return false;
+	return verify_check_type_attribute(c, elem, name, value);
 }
 
 gb_internal DECL_ATTRIBUTE_PROC(asm_decl_attribute) {

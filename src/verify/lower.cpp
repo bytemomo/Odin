@@ -2367,8 +2367,6 @@ struct Lowerer {
 			}
 			return e;
 		}
-		case ::VerifyExpr_Ghost:
-			return lower_expr(ctx, vn->arg0, expected_t, stmts);
 		case ::VerifyExpr_Assert:
 		case ::VerifyExpr_Assume:
 		case ::VerifyExpr_Reveal:
@@ -6103,16 +6101,6 @@ struct Lowerer {
 				out->push_back(make_assume_stmt(formula, pos));
 				return;
 			}
-			if (vn->kind == ::VerifyExpr_Ghost) {
-				if (vn->arg0 != nullptr) {
-					if (::is_ast_stmt(vn->arg0) || ::is_ast_decl(vn->arg0)) {
-						lower_stmt(ctx, vn->arg0, out);
-					} else {
-						(void)lower_expr(ctx, vn->arg0, nullptr, out);
-					}
-				}
-				return;
-			}
 		}
 
 		(void)lower_expr(ctx, expr, nullptr, out);
@@ -9438,7 +9426,7 @@ struct Lowerer {
 
 		if (ctx.fn->is_pure_ghost_spec()) {
 			if (ctx.fn->returns.size() != 1) {
-				report_error(ctx.fn->pos, "#ghost #pure procedure '" + ctx.fn->name + "' must have exactly 1 return value");
+				report_error(ctx.fn->pos, "@(ghost, pure) procedure '" + ctx.fn->name + "' must have exactly 1 return value");
 				return;
 			}
 			ctx.in_contract = true;
